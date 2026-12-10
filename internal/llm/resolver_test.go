@@ -1,12 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package llm
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alibaba/open-code-review/internal/chatgptauth"
 )
 
 func TestStripModelSuffix(t *testing.T) {
@@ -263,8 +271,341 @@ func clearAllEnv(t *testing.T) {
 		"OCR_LLM_URL", "OCR_LLM_TOKEN", "OCR_LLM_MODEL", "OCR_LLM_AUTH_HEADER", "OCR_USE_ANTHROPIC", "OCR_LLM_PROTOCOL",
 		"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
 		"ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		"MINIMAX_GLOBAL_API_KEY", "MINIMAX_API_KEY",
 	} {
 		t.Setenv(k, "")
+	}
+	// Point os.UserHomeDir at an empty dir so the tryShellRC strategy cannot read
+	// the developer's (or a self-hosted CI runner's) real ~/.zshrc: one exporting
+	// the ANTHROPIC_* trio would resolve a live endpoint and break every test that
+	// asserts resolution fails. HOME covers Unix, USERPROFILE Windows; setting the
+	// one that does not apply is harmless.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+}
+
+func writeResolverConfig(t *testing.T, cfg configFile) (string, []byte) {
+	t.Helper()
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path, data
+}
+
+func TestResolveEndpoint_ConfigPrecedesOCREnvironment(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	t.Setenv("OCR_LLM_MODEL", "env-model")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{
+		URL: "https://config.example.com/v1", AuthToken: "config-token", Model: "config-model",
+	}})
+	ep, err := ResolveEndpoint(path)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if ep.Source != "OCR config file" || ep.Model != "config-model" || ep.Token != "config-token" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpoint_ConfigPrecedesClaudeCodeEnvironment(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://incomplete.example.com/v1")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://claude.example.com")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "claude-token")
+	t.Setenv("ANTHROPIC_MODEL", "claude-model")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{
+		URL: "https://config.example.com/v1", AuthToken: "config-token", Model: "config-model",
+	}})
+	ep, err := ResolveEndpoint(path)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if ep.Source != "OCR config file" || ep.Model != "config-model" || ep.Token != "config-token" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpoint_IncompleteConfigFallsBackToOCREnvironment(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	t.Setenv("OCR_LLM_MODEL", "env-model")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{
+		URL: "https://incomplete-config.example.com/v1",
+	}})
+	ep, err := ResolveEndpoint(path)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if ep.Source != "OCR environment" || ep.Token != "env-token" || ep.Model != "env-model" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpoint_ConfigPrecedesInvalidCompleteEnvironment(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	t.Setenv("OCR_LLM_MODEL", "env-model")
+	t.Setenv("OCR_LLM_PROTOCOL", "not-a-protocol")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{
+		URL: "https://config.example.com/v1", AuthToken: "config-token", Model: "config-model",
+	}})
+	ep, err := ResolveEndpoint(path)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if ep.Source != "OCR config file" || ep.Model != "config-model" || ep.Token != "config-token" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpointWithOptions_ModelOverrideCompletesOCREnvironment(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	path, _ := writeResolverConfig(t, configFile{})
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{Model: "cli-model"})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Source != "OCR environment" || ep.Model != "cli-model" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpointWithOptions_ModelOverrideBeatsEnvironmentModel(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	t.Setenv("OCR_LLM_MODEL", "env-model")
+	ep, err := ResolveEndpointWithOptions(filepath.Join(t.TempDir(), "missing.json"), ResolveOptions{Model: "cli-model"})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Source != "OCR environment" || ep.Model != "cli-model" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpointWithOptions_ExplicitProvider(t *testing.T) {
+	tests := []struct {
+		name, provider, wantURL, wantToken, wantModel, wantProtocol string
+		cfg                                                         configFile
+	}{
+		{
+			name: "built-in", provider: "anthropic", wantToken: "anthropic-token",
+			wantURL:   "https://api.anthropic.com/v1/messages",
+			wantModel: "claude-sonnet-4-6", wantProtocol: ProtocolAnthropic,
+			cfg: configFile{
+				Provider: "openai",
+				Providers: map[string]providerEntryConfig{
+					"openai":    {APIKey: "openai-token", Model: "gpt-4o"},
+					"anthropic": {APIKey: "anthropic-token", Model: "claude-sonnet-4-6"},
+				},
+			},
+		},
+		{
+			name: "custom", provider: "my-gateway", wantToken: "gateway-token",
+			wantURL:   "https://gateway.example.com/v1",
+			wantModel: "llama-3-8b", wantProtocol: ProtocolOpenAIChatCompletions,
+			cfg: configFile{
+				Provider: "openai",
+				Providers: map[string]providerEntryConfig{
+					"openai": {APIKey: "openai-token", Model: "gpt-4o"},
+				},
+				CustomProviders: map[string]providerEntryConfig{
+					"my-gateway": {APIKey: "gateway-token", URL: "https://gateway.example.com/v1", Protocol: ProtocolOpenAIChatCompletions, Model: "llama-3-8b"},
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+			t.Setenv("OCR_LLM_TOKEN", "env-token")
+			t.Setenv("OCR_LLM_MODEL", "env-model")
+			path, before := writeResolverConfig(t, tt.cfg)
+			ep, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: tt.provider})
+			if err != nil {
+				t.Fatalf("ResolveEndpointWithOptions: %v", err)
+			}
+			if ep.Provider != tt.provider || ep.URL != tt.wantURL || ep.Token != tt.wantToken || ep.Model != tt.wantModel || ep.Protocol != tt.wantProtocol {
+				t.Fatalf("endpoint = %+v", ep)
+			}
+			after, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("read config: %v", readErr)
+			}
+			if !bytes.Equal(after, before) {
+				t.Fatalf("successful override changed config: before=%s after=%s", before, after)
+			}
+		})
+	}
+}
+
+func TestResolveEndpointWithOptions_DifferentProviderDoesNotReuseTopLevelModel(t *testing.T) {
+	tests := []struct {
+		name, provider string
+		cfg            configFile
+	}{
+		{
+			name:     "built-in",
+			provider: "anthropic",
+			cfg: configFile{
+				Provider: "openai",
+				Model:    "gpt-5.4",
+				Providers: map[string]providerEntryConfig{
+					"anthropic": {APIKey: "anthropic-token"},
+				},
+			},
+		},
+		{
+			name:     "custom",
+			provider: "my-gateway",
+			cfg: configFile{
+				Provider: "openai",
+				Model:    "gpt-5.4",
+				CustomProviders: map[string]providerEntryConfig{
+					"my-gateway": {
+						APIKey:   "gateway-token",
+						URL:      "https://gateway.example.com/v1",
+						Protocol: ProtocolOpenAIChatCompletions,
+					},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			path, _ := writeResolverConfig(t, tt.cfg)
+
+			_, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: tt.provider})
+			if err == nil || !strings.Contains(err.Error(), "has no model configured") || !strings.Contains(err.Error(), "pass --model") {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveEndpointWithOptions_SameProviderPreservesTopLevelModel(t *testing.T) {
+	clearAllEnv(t)
+	path, _ := writeResolverConfig(t, configFile{
+		Provider: "openai",
+		Model:    "gpt-5.4",
+		Providers: map[string]providerEntryConfig{
+			"openai": {APIKey: "openai-token"},
+		},
+	})
+
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: "openai"})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Provider != "openai" || ep.Model != "gpt-5.4" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+}
+
+func TestResolveEndpointWithOptions_ExplicitProviderAndModel(t *testing.T) {
+	clearAllEnv(t)
+	path, _ := writeResolverConfig(t, configFile{
+		Providers: map[string]providerEntryConfig{
+			"anthropic": {APIKey: "anthropic-token", Model: "claude-sonnet-4-6"},
+		},
+	})
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{
+		Provider: "anthropic",
+		Model:    "claude-opus-4-6",
+	})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Provider != "anthropic" || ep.Model != "claude-opus-4-6" {
+		t.Fatalf("endpoint = %+v", ep)
+	}
+
+	var unknown ResolvedEndpoint
+	stderr := captureStderr(t, func() {
+		unknown, err = ResolveEndpointWithOptions(path, ResolveOptions{
+			Provider: "anthropic",
+			Model:    "not-a-registered-model",
+		})
+	})
+	if err != nil || unknown.Model != "not-a-registered-model" || !strings.Contains(stderr, `model "not-a-registered-model" is not in the suggested models for provider "anthropic"`) {
+		t.Fatalf("endpoint = %+v, error = %v, stderr = %q", unknown, err, stderr)
+	}
+}
+
+func TestResolveEndpointWithOptions_ExplicitProviderWithoutConfigNamesSection(t *testing.T) {
+	tests := []struct {
+		provider, section string
+	}{
+		{provider: "anthropic", section: "providers"},
+		{provider: "my-gateway", section: "custom_providers"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.provider, func(t *testing.T) {
+			clearAllEnv(t)
+			path := filepath.Join(t.TempDir(), "missing.json")
+			_, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: tt.provider})
+			if err == nil || !strings.Contains(err.Error(), tt.provider) || !strings.Contains(err.Error(), tt.section) {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveEndpointWithOptions_UnknownProviderFailsWithoutFallbackOrMutation(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	t.Setenv("OCR_LLM_MODEL", "env-model")
+	path, before := writeResolverConfig(t, configFile{
+		Provider:  "openai",
+		Providers: map[string]providerEntryConfig{"openai": {APIKey: "openai-token", Model: "gpt-4o"}},
+	})
+	_, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: "missing-provider"})
+	if err == nil || !strings.Contains(err.Error(), `provider "missing-provider"`) || !strings.Contains(err.Error(), "custom_providers") {
+		t.Fatalf("error = %v", err)
+	}
+	after, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("read config: %v", readErr)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("config changed: before=%s after=%s", before, after)
+	}
+}
+
+func TestResolveEndpointWithOptions_ExplicitProviderUsesProviderAPIKeyEnvironmentFallback(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("ANTHROPIC_API_KEY", "environment-token")
+	t.Setenv("OCR_LLM_URL", "https://generic-environment.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "generic-environment-token")
+	t.Setenv("OCR_LLM_MODEL", "generic-environment-model")
+	path, _ := writeResolverConfig(t, configFile{
+		Providers: map[string]providerEntryConfig{
+			"anthropic": {Model: "claude-sonnet-4-6"},
+		},
+	})
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: "anthropic"})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Token != "environment-token" || ep.URL != "https://api.anthropic.com/v1/messages" || ep.Model != "claude-sonnet-4-6" {
+		t.Fatalf("endpoint = %+v", ep)
 	}
 }
 
@@ -440,6 +781,81 @@ func TestResolveEndpoint_ProviderAPIKeyEnvFallback(t *testing.T) {
 	}
 }
 
+func TestResolveEndpoint_MiniMaxProviderEnvFallback(t *testing.T) {
+	tests := []struct {
+		name, provider, envName, wantToken, wantURL string
+	}{
+		{
+			name:      "global",
+			provider:  "minimax",
+			envName:   "MINIMAX_GLOBAL_API_KEY",
+			wantToken: "global-token",
+			wantURL:   "https://api.minimax.io/v1",
+		},
+		{
+			name:      "china",
+			provider:  "minimax-cn",
+			envName:   "MINIMAX_API_KEY",
+			wantToken: "china-token",
+			wantURL:   "https://api.minimaxi.com/v1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			t.Setenv(tt.envName, tt.wantToken)
+			path, _ := writeResolverConfig(t, configFile{
+				Providers: map[string]providerEntryConfig{
+					tt.provider: {Model: "MiniMax-M3"},
+				},
+			})
+
+			ep, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: tt.provider})
+			if err != nil {
+				t.Fatalf("ResolveEndpointWithOptions: %v", err)
+			}
+			if ep.Provider != tt.provider || ep.Token != tt.wantToken || ep.URL != tt.wantURL || ep.Model != "MiniMax-M3" {
+				t.Fatalf("endpoint = %+v", ep)
+			}
+		})
+	}
+}
+
+func TestResolveEndpoint_MiniMaxProviderRejectsOtherRegionEnv(t *testing.T) {
+	tests := []struct {
+		name, provider, wrongEnvName string
+	}{
+		{
+			name:         "global rejects china key",
+			provider:     "minimax",
+			wrongEnvName: "MINIMAX_API_KEY",
+		},
+		{
+			name:         "china rejects global key",
+			provider:     "minimax-cn",
+			wrongEnvName: "MINIMAX_GLOBAL_API_KEY",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			t.Setenv(tt.wrongEnvName, "wrong-region-token")
+			path, _ := writeResolverConfig(t, configFile{
+				Providers: map[string]providerEntryConfig{
+					tt.provider: {Model: "MiniMax-M3"},
+				},
+			})
+
+			_, err := ResolveEndpointWithOptions(path, ResolveOptions{Provider: tt.provider})
+			if err == nil || !strings.Contains(err.Error(), "has no api_key or api_key_cmd configured and no environment variable fallback found") {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
 func TestResolveEndpoint_ProviderMissingAPIKey(t *testing.T) {
 	clearAllEnv(t)
 
@@ -566,6 +982,38 @@ func TestResolveEndpoint_CustomProviderMissingFields(t *testing.T) {
 	_, err := ResolveEndpoint(cfgPath)
 	if err == nil {
 		t.Fatal("expected error for custom provider missing required fields")
+	}
+}
+
+func TestResolveEndpoint_CustomProviderNoEnvFallback(t *testing.T) {
+	clearAllEnv(t)
+	// A preset provider would pick this up; a custom provider must not, since it
+	// has no associated env var. The api_key/api_key_cmd precedence relies on it.
+	t.Setenv("ANTHROPIC_API_KEY", "env-api-key")
+
+	cfg := configFile{
+		Provider: "my-gateway",
+		CustomProviders: map[string]providerEntryConfig{
+			"my-gateway": {
+				URL:      "https://gateway.internal.com/v1",
+				Protocol: "openai",
+				Model:    "llama-3-70b",
+				// No api_key and no api_key_cmd.
+			},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := ResolveEndpoint(cfgPath)
+	if err == nil {
+		t.Fatal("expected error: custom providers have no environment variable fallback")
+	}
+	if !strings.Contains(err.Error(), "no api_key or api_key_cmd configured") {
+		t.Errorf("error = %v, want the missing-credential error", err)
 	}
 }
 
@@ -705,7 +1153,7 @@ func TestResolveEndpointWithModelOverride_ValidModelInPresetList(t *testing.T) {
 	}
 }
 
-func TestResolveEndpointWithModelOverride_InvalidModelInPresetList(t *testing.T) {
+func TestResolveEndpointWithModelOverride_UnlistedPresetModelWarns(t *testing.T) {
 	clearAllEnv(t)
 
 	cfg := configFile{
@@ -720,15 +1168,116 @@ func TestResolveEndpointWithModelOverride_InvalidModelInPresetList(t *testing.T)
 		t.Fatalf("write config: %v", err)
 	}
 
-	_, err := ResolveEndpointWithModelOverride(cfgPath, "claude-opsu-4-6")
-	if err == nil {
-		t.Fatal("expected error for invalid model override")
+	var ep ResolvedEndpoint
+	var err error
+	stderr := captureStderr(t, func() {
+		ep, err = ResolveEndpointWithModelOverride(cfgPath, "claude-opsu-4-6")
+	})
+	if err != nil || ep.Model != "claude-opsu-4-6" {
+		t.Fatalf("endpoint = %+v, error = %v", ep, err)
 	}
-	if !strings.Contains(err.Error(), "not available for provider") {
-		t.Errorf("error message should mention model unavailability, got: %v", err)
+	if !strings.Contains(stderr, `model "claude-opsu-4-6" is not in the suggested models for provider "anthropic"`) || !strings.Contains(stderr, "the provider will validate it") {
+		t.Errorf("stderr = %q, want model warning and provider validation guidance", stderr)
 	}
-	if !strings.Contains(err.Error(), "available models:") {
-		t.Errorf("error message should list available models, got: %v", err)
+}
+
+func TestResolveEndpointWithModelOverride_UnlistedModelStillRunsAPIKeyCmd(t *testing.T) {
+	clearAllEnv(t)
+
+	cfg := configFile{
+		Provider: "anthropic",
+		Providers: map[string]providerEntryConfig{
+			"anthropic": {APIKeyCmd: "ocr-no-such-secret-command", Model: "claude-sonnet-4-6"},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var err error
+	stderr := captureStderr(t, func() {
+		_, err = ResolveEndpointWithModelOverride(cfgPath, "claude-opsu-4-6")
+	})
+	if err == nil || !strings.Contains(err.Error(), "api_key_cmd") {
+		t.Fatalf("error = %v, want api_key_cmd failure", err)
+	}
+	if !strings.Contains(stderr, `model "claude-opsu-4-6" is not in the suggested models`) {
+		t.Errorf("stderr = %q, want warning before api_key_cmd runs", stderr)
+	}
+}
+
+// A bad global env override must be rejected before any strategy runs:
+// OCR_LLM_TIMEOUT="30s" (the field wants a bare integer) used to be parsed only
+// after an endpoint resolved, so the user authenticated to 1Password/Touch ID
+// and then got a config error. A failing command proves it ran when it should not.
+func TestResolveEndpointWithModelOverride_BadEnvOverrideDoesNotRunAPIKeyCmd(t *testing.T) {
+	tests := []struct {
+		name     string
+		env      string
+		value    string
+		wantErr  string
+		wantErr2 string
+	}{
+		{
+			name:    "non-integer timeout",
+			env:     "OCR_LLM_TIMEOUT",
+			value:   "30s",
+			wantErr: "OCR_LLM_TIMEOUT must be an integer (seconds)",
+		},
+		{
+			name:    "negative timeout",
+			env:     "OCR_LLM_TIMEOUT",
+			value:   "-30",
+			wantErr: "OCR_LLM_TIMEOUT",
+		},
+		{
+			name:     "reserved extra header",
+			env:      "OCR_LLM_EXTRA_HEADERS",
+			value:    "authorization=leak",
+			wantErr:  "OCR_LLM_EXTRA_HEADERS",
+			wantErr2: "reserved header",
+		},
+		{
+			name:     "malformed extra header",
+			env:      "OCR_LLM_EXTRA_HEADERS",
+			value:    "no-equals-sign",
+			wantErr:  "OCR_LLM_EXTRA_HEADERS",
+			wantErr2: "expected key=value",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			t.Setenv(tt.env, tt.value)
+
+			cfg := configFile{
+				Provider: "anthropic",
+				Providers: map[string]providerEntryConfig{
+					"anthropic": {APIKeyCmd: "ocr-no-such-secret-command", Model: "claude-sonnet-4-6"},
+				},
+			}
+			data, _ := json.Marshal(cfg)
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			_, err := ResolveEndpoint(cfgPath)
+			if err == nil {
+				t.Fatalf("expected error for %s=%q", tt.env, tt.value)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error %q does not contain %q", err.Error(), tt.wantErr)
+			}
+			if tt.wantErr2 != "" && !strings.Contains(err.Error(), tt.wantErr2) {
+				t.Errorf("error %q does not contain %q", err.Error(), tt.wantErr2)
+			}
+			if strings.Contains(err.Error(), "api_key_cmd") {
+				t.Errorf("api_key_cmd ran before %s was validated, got: %v", tt.env, err)
+			}
+		})
 	}
 }
 
@@ -819,6 +1368,105 @@ func TestResolveEndpointWithModelOverride_NoValidationWhenNoModelList(t *testing
 	}
 }
 
+func TestResolveEndpointWithModelOverride_OpenRouterAcceptsUnlistedModel(t *testing.T) {
+	clearAllEnv(t)
+
+	cfg := configFile{
+		Provider: "openrouter",
+		Providers: map[string]providerEntryConfig{
+			"openrouter": {
+				APIKey: "test-key",
+				Models: []string{"custom-picker-suggestion"},
+			},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	const model = "openai/gpt-5.2"
+	var ep ResolvedEndpoint
+	var err error
+	stderr := captureStderr(t, func() {
+		ep, err = ResolveEndpointWithOptions(cfgPath, ResolveOptions{Provider: "openrouter", Model: model})
+	})
+	if err != nil {
+		t.Fatalf("OpenRouter rejected an unlisted model: %v", err)
+	}
+	if ep.Model != model || ep.Provider != "openrouter" {
+		t.Fatalf("resolved model/provider = %q/%q, want %q/openrouter", ep.Model, ep.Provider, model)
+	}
+	if !strings.Contains(stderr, `model "`+model+`" is not in the suggested models for provider "openrouter"`) {
+		t.Errorf("stderr = %q, want unlisted model warning", stderr)
+	}
+}
+
+func TestResolveEndpointWithModelOverride_AllBuiltInProvidersAcceptUnlistedModel(t *testing.T) {
+	clearAllEnv(t)
+	const model = "unlisted-model-for-test"
+	for _, provider := range ListProviders() {
+		t.Run(provider.Name, func(t *testing.T) {
+			entry := providerEntryConfig{APIKey: "test-key", AWSRegion: "us-west-2"}
+			var credentialCalls int
+			if provider.Name == "chatgpt" {
+				entry = providerEntryConfig{}
+				oldCredentials, oldModels := chatGPTCredentials, chatGPTModels
+				t.Cleanup(func() { chatGPTCredentials, chatGPTModels = oldCredentials, oldModels })
+				chatGPTCredentials = func(context.Context, string) (*chatgptauth.Auth, error) {
+					credentialCalls++
+					return &chatgptauth.Auth{ClientID: "account-fixture", AccessToken: "siwc-fixture"}, nil
+				}
+				chatGPTModels = func(context.Context, *chatgptauth.Auth) ([]chatgptauth.Model, error) {
+					t.Fatal("explicit ChatGPT model queried the catalog")
+					return nil, nil
+				}
+			}
+			path, _ := writeResolverConfig(t, configFile{
+				Provider: provider.Name,
+				Providers: map[string]providerEntryConfig{
+					provider.Name: entry,
+				},
+			})
+			var ep ResolvedEndpoint
+			var err error
+			stderr := captureStderr(t, func() {
+				ep, err = ResolveEndpointWithModelOverride(path, model)
+			})
+			if err != nil || ep.Model != model || ep.Provider != provider.Name {
+				t.Fatalf("endpoint = %+v, error = %v", ep, err)
+			}
+			if provider.Name == "chatgpt" {
+				if credentialCalls != 1 || !ep.ChatGPTPlan || !ep.RequiresStreaming || !ep.RejectsSamplingParams || ep.URL != chatgptauth.Resource || ep.Token != "siwc-fixture" || ep.ChatGPTAccount != "account-fixture" || stderr != "" {
+					t.Fatalf("endpoint = %+v, credential calls = %d, stderr = %q", ep, credentialCalls, stderr)
+				}
+			} else if strings.Count(stderr, "[ocr] WARNING: model") != 1 || !strings.Contains(stderr, fmt.Sprintf("for provider %q", provider.Name)) {
+				t.Errorf("stderr = %q, want one warning for %s", stderr, provider.Name)
+			}
+		})
+	}
+}
+
+func TestResolveEndpoint_UnlistedConfiguredModelDoesNotWarn(t *testing.T) {
+	clearAllEnv(t)
+	path, _ := writeResolverConfig(t, configFile{
+		Provider: "anthropic",
+		Model:    "unlisted-configured-model",
+		Providers: map[string]providerEntryConfig{
+			"anthropic": {APIKey: "test-key"},
+		},
+	})
+	var ep ResolvedEndpoint
+	var err error
+	stderr := captureStderr(t, func() {
+		ep, err = ResolveEndpoint(path)
+	})
+	if err != nil || ep.Model != "unlisted-configured-model" || stderr != "" {
+		t.Fatalf("endpoint = %+v, error = %v, stderr = %q", ep, err, stderr)
+	}
+}
+
 func TestResolveEndpointWithModelOverride_MergesPresetAndEntryModels(t *testing.T) {
 	clearAllEnv(t)
 
@@ -837,27 +1485,42 @@ func TestResolveEndpointWithModelOverride_MergesPresetAndEntryModels(t *testing.
 		t.Fatalf("write config: %v", err)
 	}
 
-	// Should accept both preset models and entry models.
-	ep1, err := ResolveEndpointWithModelOverride(cfgPath, "claude-opus-4-8")
+	var ep1 ResolvedEndpoint
+	var err error
+	stderr := captureStderr(t, func() {
+		ep1, err = ResolveEndpointWithModelOverride(cfgPath, "claude-opus-5-5")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error for preset model: %v", err)
 	}
-	if ep1.Model != "claude-opus-4-8" {
-		t.Errorf("Model = %q, want %q", ep1.Model, "claude-opus-4-8")
+	if ep1.Model != "claude-opus-5-5" || stderr != "" {
+		t.Errorf("endpoint = %+v, stderr = %q, want listed model without warning", ep1, stderr)
 	}
 
-	ep2, err := ResolveEndpointWithModelOverride(cfgPath, "custom-model-1")
+	var ep2 ResolvedEndpoint
+	stderr = captureStderr(t, func() {
+		ep2, err = ResolveEndpointWithModelOverride(cfgPath, "custom-model-1")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error for entry model: %v", err)
 	}
-	if ep2.Model != "custom-model-1" {
-		t.Errorf("Model = %q, want %q", ep2.Model, "custom-model-1")
+	if ep2.Model != "custom-model-1" || stderr != "" {
+		t.Errorf("endpoint = %+v, stderr = %q, want user-added model without warning", ep2, stderr)
 	}
 
-	// Should reject models not in either list.
-	_, err = ResolveEndpointWithModelOverride(cfgPath, "invalid-model")
-	if err == nil {
-		t.Fatal("expected error for model not in preset or entry lists")
+	var ep3 ResolvedEndpoint
+	stderr = captureStderr(t, func() {
+		ep3, err = ResolveEndpointWithModelOverride(cfgPath, "unknown-model")
+	})
+	if err != nil || ep3.Model != "unknown-model" || !strings.Contains(stderr, `model "unknown-model" is not in the suggested models`) {
+		t.Fatalf("endpoint = %+v, error = %v, stderr = %q", ep3, err, stderr)
+	}
+
+	stderr = captureStderr(t, func() {
+		_, err = ResolveEndpoint(cfgPath)
+	})
+	if err == nil || !strings.Contains(err.Error(), "has no model configured") || stderr != "" {
+		t.Fatalf("error = %v, stderr = %q, want no warning without --model", err, stderr)
 	}
 }
 
@@ -1190,6 +1853,38 @@ func TestResolveEndpoint_EnvExtraHeadersMergedWithConfigFile(t *testing.T) {
 	}
 }
 
+func TestResolveEndpoint_SessionKeyPlaceholderPreserved(t *testing.T) {
+	clearAllEnv(t)
+
+	cfg := configFile{
+		Provider: "my-gateway",
+		CustomProviders: map[string]providerEntryConfig{
+			"my-gateway": {
+				APIKey:       "sk-test",
+				URL:          "https://gateway.example.com/v1",
+				Protocol:     "openai",
+				Model:        "some-model",
+				ExtraHeaders: map[string]string{"x-session-affinity": "{ocr_session_key}"},
+			},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	ep, err := ResolveEndpoint(cfgPath)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// The template placeholder must survive resolution untouched.
+	// Expansion happens in the client, per request.
+	if v := ep.ExtraHeaders["x-session-affinity"]; v != "{ocr_session_key}" {
+		t.Errorf("ExtraHeaders[\"x-session-affinity\"] = %q, want raw placeholder", v)
+	}
+}
+
 func TestResolveEndpoint_LegacyLlmExtraHeaders(t *testing.T) {
 	clearAllEnv(t)
 
@@ -1356,7 +2051,7 @@ func TestNewLLMClient_TimeoutForwarded(t *testing.T) {
 		Timeout: 2 * time.Minute,
 	}
 
-	client := NewLLMClient(ep)
+	client := NewLLMClient(ep, nil, nil)
 	if client == nil {
 		t.Fatal("NewLLMClient returned nil")
 	}
@@ -1380,7 +2075,7 @@ func TestNewLLMClient_DefaultTimeout(t *testing.T) {
 		// Timeout not set — should default to 5 minutes
 	}
 
-	client := NewLLMClient(ep)
+	client := NewLLMClient(ep, nil, nil)
 	if oc, ok := client.(*OpenAIClient); ok {
 		if oc.cfg.Timeout != 5*time.Minute {
 			t.Errorf("OpenAIClient cfg.Timeout = %v, want default %v", oc.cfg.Timeout, 5*time.Minute)
@@ -1820,5 +2515,425 @@ func TestEnsureMessagesSuffix(t *testing.T) {
 				t.Errorf("ensureMessagesSuffix(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestResolveEndpoint_PresetProviderURLOverride verifies that a configured
+// providers.<name>.url overrides the preset BaseURL for a built-in provider,
+// while the same provider without a url field falls back to preset.BaseURL.
+// litellm is the canonical case: a self-hosted gateway whose URL is rarely the
+// preset default (http://localhost:4000/v1).
+func TestResolveEndpoint_PresetProviderURLOverride(t *testing.T) {
+	clearAllEnv(t)
+
+	cfg := configFile{
+		Provider: "litellm",
+		Providers: map[string]providerEntryConfig{
+			"litellm": {APIKey: "sk-litellm-test", Model: "openai/gpt-5.4", URL: "https://gateway.internal:8000/v1"},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	ep, err := ResolveEndpoint(cfgPath)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ep.URL != "https://gateway.internal:8000/v1" {
+		t.Errorf("URL = %q, want %q (configured url should override preset default)", ep.URL, "https://gateway.internal:8000/v1")
+	}
+	if ep.Protocol != ProtocolOpenAIChatCompletions {
+		t.Errorf("Protocol = %q, want %q", ep.Protocol, ProtocolOpenAIChatCompletions)
+	}
+}
+
+// TestResolveEndpoint_PresetProviderURLDefaultsToPreset verifies that a
+// built-in provider without a configured url resolves to preset.BaseURL.
+func TestResolveEndpoint_PresetProviderURLDefaultsToPreset(t *testing.T) {
+	clearAllEnv(t)
+
+	cfg := configFile{
+		Provider: "litellm",
+		Providers: map[string]providerEntryConfig{
+			"litellm": {APIKey: "sk-litellm-test", Model: "openai/gpt-5.4"},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	ep, err := ResolveEndpoint(cfgPath)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ep.URL != "http://localhost:4000/v1" {
+		t.Errorf("URL = %q, want %q (preset default should be used when no url configured)", ep.URL, "http://localhost:4000/v1")
+	}
+}
+
+func TestParseRetryCodes(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		want     []int
+		wantWarn bool
+		wantErr  string
+	}{
+		{name: "empty string", input: "", want: nil},
+		{name: "whitespace only", input: "   ", want: nil},
+		{name: "single code", input: "403", want: []int{403}},
+		{name: "multiple codes", input: "403,400", want: []int{403, 400}},
+		{name: "with spaces", input: " 403 , 400 ", want: []int{403, 400}},
+		{name: "deduplicates", input: "403,403,400", want: []int{403, 400}},
+		{name: "rejects non-integer", input: "abc", wantErr: "invalid retry code"},
+		{name: "rejects 2xx", input: "200", wantErr: "must be a 4xx status code"},
+		{name: "rejects 3xx", input: "301", wantErr: "must be a 4xx status code"},
+		{name: "rejects 5xx", input: "500", wantErr: "must be a 4xx status code"},
+		{name: "rejects 600", input: "600", wantErr: "must be a 4xx status code"},
+		{name: "filters 408 with warning", input: "408", want: nil, wantWarn: true},
+		{name: "filters 409 with warning", input: "409", want: nil, wantWarn: true},
+		{name: "filters 429 with warning", input: "429", want: nil, wantWarn: true},
+		{name: "filters redundant keeps valid", input: "429,403", want: []int{403}, wantWarn: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, warnings, err := ParseRetryCodes(tt.input)
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error %q does not contain %q", err.Error(), tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tt.wantWarn && len(warnings) == 0 {
+				t.Fatal("expected warnings, got none")
+			}
+			if !tt.wantWarn && len(warnings) > 0 {
+				t.Fatalf("unexpected warnings: %v", warnings)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("got[%d] = %d, want %d", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestResolveEndpoint_ProviderRetryCodes(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	cfg := configFile{
+		Provider: "test",
+		Model:    "m",
+		CustomProviders: map[string]providerEntryConfig{
+			"test": {
+				APIKey:     "k",
+				URL:        "http://localhost/v1",
+				Protocol:   "openai",
+				Model:      "m",
+				RetryCodes: []int{403, 400},
+			},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	os.WriteFile(cfgFile, data, 0o644)
+
+	ep, err := ResolveEndpoint(cfgFile)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if len(ep.RetryCodes) != 2 || ep.RetryCodes[0] != 403 || ep.RetryCodes[1] != 400 {
+		t.Errorf("RetryCodes = %v, want [403, 400]", ep.RetryCodes)
+	}
+}
+
+func TestResolveEndpoint_LegacyLlmRetryCodes(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	cfg := configFile{
+		Llm: llmFileConfig{
+			URL:        "http://localhost/v1/messages",
+			AuthToken:  "t",
+			Model:      "m",
+			Protocol:   "anthropic",
+			RetryCodes: []int{403},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	os.WriteFile(cfgFile, data, 0o644)
+
+	ep, err := ResolveEndpoint(cfgFile)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if len(ep.RetryCodes) != 1 || ep.RetryCodes[0] != 403 {
+		t.Errorf("RetryCodes = %v, want [403]", ep.RetryCodes)
+	}
+}
+
+func TestResolveEndpoint_InvalidRetryCodes(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	cfg := configFile{
+		Provider: "test",
+		Model:    "m",
+		CustomProviders: map[string]providerEntryConfig{
+			"test": {
+				APIKey:     "k",
+				URL:        "http://localhost/v1",
+				Protocol:   "openai",
+				Model:      "m",
+				RetryCodes: []int{500},
+			},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	os.WriteFile(cfgFile, data, 0o644)
+
+	_, err := ResolveEndpoint(cfgFile)
+	if err == nil {
+		t.Fatal("expected error for invalid retry code 500")
+	}
+	if !strings.Contains(err.Error(), "must be a 4xx status code") {
+		t.Errorf("error %q does not mention 4xx requirement", err.Error())
+	}
+}
+
+func TestResolveEndpoint_RedundantRetryCodesFiltered(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	cfg := configFile{
+		Provider: "test",
+		Model:    "m",
+		CustomProviders: map[string]providerEntryConfig{
+			"test": {
+				APIKey:     "k",
+				URL:        "http://localhost/v1",
+				Protocol:   "openai",
+				Model:      "m",
+				RetryCodes: []int{429, 403},
+			},
+		},
+	}
+	data, _ := json.Marshal(cfg)
+	os.WriteFile(cfgFile, data, 0o644)
+
+	ep, err := ResolveEndpoint(cfgFile)
+	if err != nil {
+		t.Fatalf("ResolveEndpoint: %v", err)
+	}
+	if len(ep.RetryCodes) != 1 || ep.RetryCodes[0] != 403 {
+		t.Errorf("RetryCodes = %v, want [403] (429 should be filtered)", ep.RetryCodes)
+	}
+}
+
+// Issue #1395: an environment generated with CRLF line endings (a .env file, a
+// Windows shell wrapper, a CI variable) can carry a trailing "\r". Endpoint
+// values used to reach url.Parse and the auth header verbatim, so a single
+// stray CR failed every file of a review with an opaque
+// "net/url: invalid control character in URL" that named neither the
+// environment nor the variable. Every subtest here fails on the pre-fix code.
+func TestResolveEndpoint_EnvValuesAreTrimmed(t *testing.T) {
+	const cr = "\r"
+
+	t.Run("OCR environment", func(t *testing.T) {
+		clearAllEnv(t)
+		t.Setenv("OCR_LLM_URL", "https://api.example.com/v1/messages"+cr)
+		t.Setenv("OCR_LLM_TOKEN", "ocr-token"+cr)
+		t.Setenv("OCR_LLM_MODEL", "claude-opus-4-7"+cr)
+
+		ep, err := ResolveEndpoint(filepath.Join(t.TempDir(), "nonexistent.json"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ep.Source != "OCR environment" {
+			t.Fatalf("Source = %q, want %q", ep.Source, "OCR environment")
+		}
+		if ep.URL != "https://api.example.com/v1/messages" {
+			t.Errorf("URL = %q, want the value with the CR trimmed", ep.URL)
+		}
+		if ep.Token != "ocr-token" {
+			t.Errorf("Token = %q, want %q", ep.Token, "ocr-token")
+		}
+		if ep.Model != "claude-opus-4-7" {
+			t.Errorf("Model = %q, want %q", ep.Model, "claude-opus-4-7")
+		}
+	})
+
+	t.Run("Claude Code environment", func(t *testing.T) {
+		clearAllEnv(t)
+		t.Setenv("ANTHROPIC_BASE_URL", "https://api.example.com"+cr)
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "cc-token"+cr)
+		t.Setenv("ANTHROPIC_MODEL", "claude-opus-4-7"+cr)
+
+		ep, err := ResolveEndpoint(filepath.Join(t.TempDir(), "nonexistent.json"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ep.Source != "Claude Code environment" {
+			t.Fatalf("Source = %q, want %q", ep.Source, "Claude Code environment")
+		}
+		// ensureMessagesSuffix appends "/v1/messages" to the value as read, so a
+		// CR that survives the read lands in the middle of the URL — a
+		// TrimSpace applied afterwards could no longer repair it.
+		if strings.ContainsRune(ep.URL, '\r') {
+			t.Errorf("URL = %q, still contains a CR", ep.URL)
+		}
+		if ep.URL != "https://api.example.com/v1/messages" {
+			t.Errorf("URL = %q, want %q", ep.URL, "https://api.example.com/v1/messages")
+		}
+		if ep.Token != "cc-token" {
+			t.Errorf("Token = %q, want %q", ep.Token, "cc-token")
+		}
+		if ep.Model != "claude-opus-4-7" {
+			t.Errorf("Model = %q, want %q", ep.Model, "claude-opus-4-7")
+		}
+	})
+
+	// A trailing CR used to make "true" unrecognized, silently selecting the
+	// OpenAI protocol instead of the default Anthropic one.
+	t.Run("OCR_USE_ANTHROPIC", func(t *testing.T) {
+		clearAllEnv(t)
+		t.Setenv("OCR_LLM_URL", "https://api.example.com/v1/messages")
+		t.Setenv("OCR_LLM_TOKEN", "ocr-token")
+		t.Setenv("OCR_LLM_MODEL", "claude-opus-4-7")
+		t.Setenv("OCR_USE_ANTHROPIC", "true"+cr)
+
+		ep, err := ResolveEndpoint(filepath.Join(t.TempDir(), "nonexistent.json"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ep.Protocol != ProtocolAnthropic {
+			t.Errorf("Protocol = %q, want %q", ep.Protocol, ProtocolAnthropic)
+		}
+	})
+
+	// The preset provider key fallback checked the trimmed value but stored the
+	// raw one, so the CR reached the auth header.
+	t.Run("preset provider api key fallback", func(t *testing.T) {
+		clearAllEnv(t)
+		t.Setenv("ANTHROPIC_API_KEY", "env-api-key"+cr)
+
+		cfgPath, _ := writeResolverConfig(t, configFile{
+			Provider: "anthropic",
+			Providers: map[string]providerEntryConfig{
+				"anthropic": {Model: "claude-sonnet-4-6"},
+			},
+		})
+
+		ep, err := ResolveEndpoint(cfgPath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ep.Token != "env-api-key" {
+			t.Errorf("Token = %q, want %q", ep.Token, "env-api-key")
+		}
+	})
+}
+
+func TestResolveEndpoint_InvalidEnvURLNamesSourceAndVariable(t *testing.T) {
+	tests := []struct {
+		name       string
+		configure  func(*testing.T)
+		wantSource string
+		wantVar    string
+	}{
+		{
+			name: "OCR environment",
+			configure: func(t *testing.T) {
+				t.Setenv(envOCRLLMURL, "https://api.example.com/\rbad")
+				t.Setenv(envOCRLLMToken, "ocr-token")
+				t.Setenv(envOCRLLMModel, "test-model")
+			},
+			wantSource: "OCR environment",
+			wantVar:    envOCRLLMURL,
+		},
+		{
+			name: "Claude Code environment",
+			configure: func(t *testing.T) {
+				t.Setenv(envCCBaseURL, "https://api.example.com/\rbad")
+				t.Setenv(envCCToken, "cc-token")
+				t.Setenv(envCCModel, "test-model")
+			},
+			wantSource: "Claude Code environment",
+			wantVar:    envCCBaseURL,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			tt.configure(t)
+
+			_, err := ResolveEndpoint(filepath.Join(t.TempDir(), "nonexistent.json"))
+			if err == nil {
+				t.Fatal("expected invalid URL error")
+			}
+			for _, want := range []string{tt.wantSource, tt.wantVar, "invalid control character in URL"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveEndpointWithOptions_DefaultRequestTimeout(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{Model: "config-model", URL: "https://config.example.com/v1", AuthToken: "config-token"}})
+
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{Model: "config-model"})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Timeout != 0 {
+		t.Fatalf("ep.Timeout = %v, want 0 (client default)", ep.Timeout)
+	}
+}
+
+func TestResolveEndpointWithOptions_EnvRequestTimeout(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	t.Setenv("OCR_LLM_TIMEOUT", "45")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{Model: "config-model", URL: "https://config.example.com/v1", AuthToken: "config-token"}})
+
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Timeout != 45*time.Second {
+		t.Fatalf("ep.Timeout = %v, want env's 45s", ep.Timeout)
+	}
+}
+
+func TestResolveEndpointWithOptions_ConfigRequestTimeout(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv("OCR_LLM_URL", "https://env.example.com/v1")
+	t.Setenv("OCR_LLM_TOKEN", "env-token")
+	path, _ := writeResolverConfig(t, configFile{Llm: llmFileConfig{Model: "config-model", URL: "https://config.example.com/v1", AuthToken: "config-token", TimeoutSec: 60}})
+
+	ep, err := ResolveEndpointWithOptions(path, ResolveOptions{})
+	if err != nil {
+		t.Fatalf("ResolveEndpointWithOptions: %v", err)
+	}
+	if ep.Timeout != 60*time.Second {
+		t.Fatalf("ep.Timeout = %v, want config's 60s", ep.Timeout)
 	}
 }

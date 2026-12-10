@@ -1,11 +1,13 @@
 .PHONY: build test clean run help fmt vet check coverage \
 	build-all dist sha256sum version-info \
 	build-linux-amd64 build-linux-arm64 build-darwin-amd64 build-darwin-arm64 \
-	build-windows-amd64 build-windows-arm64
+	build-windows-amd64 build-windows-arm64 \
+	license-check license-add english-check
 
 BINARY_NAME := opencodereview
 GO          := go
 DIST_DIR    := ./dist
+EXE         := $(if $(filter Windows_NT,$(OS)),.exe,)
 
 # Version info — use git tag if available, fallback to short commit hash
 GIT_TAG     := $(shell git describe --tags --abbrev=0 2>/dev/null || echo "")
@@ -29,17 +31,23 @@ endef
 
 # ── Development targets ──────────────────────────────────────────────────────
 build:
-	$(GO) build -ldflags "$(LD_FLAGS)" -o $(DIST_DIR)/$(BINARY_NAME) ./cmd/opencodereview
+	$(GO) build -ldflags "$(LD_FLAGS)" -o $(DIST_DIR)/$(BINARY_NAME)$(EXE) ./cmd/opencodereview
 
+# No node_modules filter is needed for the docs site: pages/go.mod puts it in a
+# module of its own, so `go list ./...` skips that subtree entirely -- see that
+# file for why a module boundary is used instead of a per-command grep. Deleting
+# it brings pages/node_modules/flatted/golang back into this list.
+# The /extensions/ filter still earns its keep: extensions/vscode has no Go code
+# of ours, but its eslint dependency installs another copy of flatted's.
 PACKAGES := $(shell $(GO) list ./... | grep -v /extensions/)
 
 test:
-	LC_ALL=C $(GO) test -v -race -count=1 $(PACKAGES)
+	LC_ALL=C OCR_HOME= $(GO) test -v -race -count=1 $(PACKAGES)
 
-COVERAGE_THRESHOLD := 80
+COVERAGE_THRESHOLD := 90
 
 coverage:
-	LC_ALL=C $(GO) test -count=1 -coverprofile=coverage.out $(PACKAGES)
+	LC_ALL=C OCR_HOME= $(GO) test -count=1 -coverprofile=coverage.out $(PACKAGES)
 	$(GO) tool cover -func=coverage.out | grep total:
 	@COVERAGE=$$($(GO) tool cover -func=coverage.out | grep total: | awk '{print $$3}' | sed 's/%//'); \
 	if awk "BEGIN {exit !($$COVERAGE < $(COVERAGE_THRESHOLD))}"; then \
@@ -52,10 +60,10 @@ clean:
 	rm -rf $(DIST_DIR) coverage.out
 
 run: build
-	$(DIST_DIR)/$(BINARY_NAME) --staged
+	$(DIST_DIR)/$(BINARY_NAME)$(EXE) --staged
 
 help: build
-	$(DIST_DIR)/$(BINARY_NAME) -h
+	$(DIST_DIR)/$(BINARY_NAME)$(EXE) -h
 
 fmt:
 	gofmt -s -w .
@@ -63,11 +71,20 @@ fmt:
 vet:
 	LC_ALL=C $(GO) vet $(PACKAGES)
 
-check:
+check: license-check english-check
 	$(GO) mod tidy
 	gofmt -s -w .
 	LC_ALL=C $(GO) vet $(PACKAGES)
 	@echo "check passed"
+
+license-check:
+	@bash scripts/verify-license.sh
+
+english-check:
+	@$(GO) run scripts/verify-english-only.go
+
+license-add:
+	@bash scripts/add-license.sh
 
 # ── Cross-platform targets ───────────────────────────────────────────────────
 build-linux-amd64:

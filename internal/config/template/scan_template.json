@@ -1,5 +1,6 @@
 {
   "MAIN_TASK": {
+    "tools": ["task_done", "code_comment", "code_search", "file_read", "file_find"],
     "messages": [
       {
         "role": "system",
@@ -78,11 +79,11 @@
     "timeout": 180
   },
   "MAX_TOKENS": 58888,
+  "MAX_COMPLETION_TOKENS": 16384,
   "MAX_TOOL_REQUEST_TIMES": 60,
   "MAX_FILE_SIZE_BYTES": 2097152,
   "BATCH_STRATEGY": "by-language",
   "BATCH_SIZE": 50,
-  "DEDUP_MIN_COMMENTS": 4,
-  "TOOL_REQUEST_WAIT_TIME_MS": 10000,
-  "MAX_SUBTASK_EXECUTION_TIME_MINUTES": 5
+  "PLAN_MODE_LINE_THRESHOLD": 200,
+  "DEDUP_MIN_COMMENTS": 4
 }

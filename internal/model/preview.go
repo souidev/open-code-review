@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package model
 
 // ExcludeReason describes why a file was excluded from review. Shared by
@@ -9,9 +12,37 @@ const (
 	ExcludeUserRule    ExcludeReason = "user_exclude"
 	ExcludeExtension   ExcludeReason = "unsupported_ext"
 	ExcludeDefaultPath ExcludeReason = "default_path"
-	ExcludeDeleted     ExcludeReason = "deleted"
-	ExcludeBinary      ExcludeReason = "binary"
+	// ExcludeSecret is a built-in credential path (for example .env or
+	// id_rsa). Like provider_directory and unlike default_path, an include
+	// rule cannot make the file reviewable.
+	ExcludeSecret ExcludeReason = "secret_exclude"
+	// ExcludeProviderDirectory is an unconditional diff-provider directory
+	// exclusion (for example vendor/ or node_modules/). Unlike default_path,
+	// an include rule cannot make the file reviewable.
+	ExcludeProviderDirectory ExcludeReason = "provider_directory"
+	// ExcludeGitignore is a repository .gitignore match. Like
+	// provider_directory it is resolved before any review rule, so an include
+	// rule cannot make the file reviewable. It exists so such a file is still
+	// counted and named: without it a gitignored path was appended to neither
+	// the reviewable nor the excluded list, and a preview reported zero files
+	// with nothing to say where they had gone.
+	ExcludeGitignore ExcludeReason = "gitignore"
+	ExcludeDeleted   ExcludeReason = "deleted"
+	ExcludeBinary    ExcludeReason = "binary"
+	ExcludeTooLarge  ExcludeReason = "too_large"
 )
+
+// IsExclusion reports whether r is one of the defined exclusion reasons.
+// ExcludeNone is not: it marks a file that was selected.
+func (r ExcludeReason) IsExclusion() bool {
+	switch r {
+	case ExcludeUserRule, ExcludeExtension, ExcludeDefaultPath, ExcludeSecret,
+		ExcludeProviderDirectory, ExcludeGitignore, ExcludeDeleted, ExcludeBinary, ExcludeTooLarge:
+		return true
+	default:
+		return false
+	}
+}
 
 // PreviewEntry is one file's preview record (mode-agnostic).
 type PreviewEntry struct {

@@ -1,13 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/alibaba/open-code-review/internal/config/rules"
 	"github.com/alibaba/open-code-review/internal/config/template"
+	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
 	"github.com/alibaba/open-code-review/internal/llm"
+	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/model"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/tool"
@@ -122,7 +129,8 @@ func TestInjectDiffMap(t *testing.T) {
 	})
 	a.diffs = []model.Diff{
 		{NewPath: "main.go", OldPath: "main.go", Diff: "+new code"},
-		{NewPath: "/dev/null", OldPath: "deleted.go", Diff: "-deleted"},
+		{NewPath: "/dev/null", OldPath: "deleted.go", Diff: "-deleted", IsDeleted: true},
+		{NewPath: "renamed.go", OldPath: "old_name.go", Diff: "+renamed", IsRenamed: true},
 	}
 
 	a.injectDiffMap()
@@ -140,12 +148,19 @@ func TestInjectDiffMap(t *testing.T) {
 	result2, _ := frd.Execute(context.Background(), map[string]any{
 		"path_array": []any{"deleted.go"},
 	})
-	if !strings.Contains(result2, "not found") {
-		t.Errorf("/dev/null path should not be in DiffMap, got: %q", result2)
+	if !strings.Contains(result2, "-deleted") {
+		t.Errorf("DiffMap did not contain deleted.go diff, got: %q", result2)
+	}
+
+	result3, _ := frd.Execute(context.Background(), map[string]any{
+		"path_array": []any{"renamed.go"},
+	})
+	if !strings.Contains(result3, "+renamed") {
+		t.Errorf("DiffMap did not contain renamed.go diff, got: %q", result3)
 	}
 }
 
-func TestFilterDiffs(t *testing.T) {
+func TestSelectFilesDropsFilteredPaths(t *testing.T) {
 	a := New(Args{
 		FileFilter: &rules.FileFilter{
 			Exclude: []string{"vendor/**"},
@@ -158,7 +173,7 @@ func TestFilterDiffs(t *testing.T) {
 		{NewPath: "handler.go"},
 	}
 
-	kept := a.filterDiffs(a.diffs)
+	kept, _ := summarizeSelection(a.selectFiles(a.diffs))
 
 	names := make(map[string]bool)
 	for _, d := range kept {
@@ -173,27 +188,6 @@ func TestFilterDiffs(t *testing.T) {
 	if !names["main.go"] || !names["handler.go"] {
 		t.Error("valid files should be kept")
 	}
-}
-
-func TestResolveSystemRule(t *testing.T) {
-	t.Run("nil SystemRule returns empty", func(t *testing.T) {
-		a := New(Args{SystemRule: nil})
-		if got := a.resolveSystemRule("main.go"); got != "" {
-			t.Errorf("expected empty, got %q", got)
-		}
-	})
-
-	t.Run("with resolver", func(t *testing.T) {
-		rule, err := rules.LoadDefault()
-		if err != nil {
-			t.Skipf("cannot load default rules: %v", err)
-		}
-		a := New(Args{SystemRule: rule})
-		got := a.resolveSystemRule("main.go")
-		if got == "" {
-			t.Error("expected non-empty rule for .go file")
-		}
-	})
 }
 
 func TestFindDiff(t *testing.T) {
@@ -230,7 +224,7 @@ func TestExecuteReviewFilter_NoFilterTask(t *testing.T) {
 		},
 	})
 
-	a.executeReviewFilter(context.Background(), model.Diff{NewPath: "a.go"}, "a.go")
+	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go"}}}, nil)
 	if client.calls != 0 {
 		t.Errorf("no LLM calls expected when ReviewFilterTask is nil, got %d", client.calls)
 	}
@@ -254,9 +248,65 @@ func TestExecuteReviewFilter_NoComments(t *testing.T) {
 		},
 	})
 
-	a.executeReviewFilter(context.Background(), model.Diff{NewPath: "a.go", Diff: "+x"}, "a.go")
+	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
 	if client.calls != 0 {
 		t.Errorf("no LLM calls expected when no comments exist, got %d", client.calls)
+	}
+}
+
+type filterRequestCaptureClient struct {
+	response *llm.ChatResponse
+	request  llm.ChatRequest
+	calls    int
+}
+
+func (c *filterRequestCaptureClient) CompletionsWithCtx(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	c.request = req
+	c.calls++
+	if c.response != nil {
+		return c.response, nil
+	}
+	content := "I approve all comments."
+	return &llm.ChatResponse{
+		Choices: []llm.Choice{{Message: llm.ResponseMessage{Content: &content}}},
+		Model:   "fake",
+	}, nil
+}
+
+func TestExecuteReviewFilter_OmitsToolChoiceAndFailsOpenWithoutToolCall(t *testing.T) {
+	sess := session.New(t.TempDir(), "main", "test", session.SessionOptions{ReviewMode: "diff"})
+	client := &filterRequestCaptureClient{}
+	collector := tool.NewCommentCollector()
+	collector.Add(model.LlmComment{Path: "a.go", Content: "keep this"})
+
+	a := New(Args{
+		LLMClient:        client,
+		Model:            "test",
+		Session:          sess,
+		CommentCollector: collector,
+		Template: template.Template{
+			ReviewFilterTask: &template.LlmConversation{
+				Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}}"}},
+			},
+			MaxTokens:           10000,
+			MaxToolRequestTimes: 5,
+			MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
+		},
+	})
+
+	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+
+	if client.calls != 1 {
+		t.Fatalf("LLM calls = %d, want 1", client.calls)
+	}
+	if client.request.ToolChoice != "" {
+		t.Errorf("ToolChoice = %q, want provider default", client.request.ToolChoice)
+	}
+	if len(client.request.Tools) != len(filterTools) {
+		t.Errorf("tools = %d, want %d", len(client.request.Tools), len(filterTools))
+	}
+	if got := len(collector.CommentsForPath("a.go")); got != 1 {
+		t.Errorf("comments = %d, want 1 after text-only response", got)
 	}
 }
 
@@ -264,11 +314,19 @@ func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
 
-	filterResp := `["c-1"]`
 	client := &fakeAgentClient{
 		responses: []*llm.ChatResponse{{
 			Choices: []llm.Choice{{
-				Message: llm.ResponseMessage{Content: &filterResp},
+				Message: llm.ResponseMessage{
+					ToolCalls: []llm.ToolCall{{
+						ID:   "call_1",
+						Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "report_incorrect_comments",
+							Arguments: `{"comment_ids":["c-1"]}`,
+						},
+					}},
+				},
 			}},
 			Usage: &llm.UsageInfo{PromptTokens: 10, CompletionTokens: 5},
 		}},
@@ -294,7 +352,7 @@ func TestExecuteReviewFilter_RemovesComments(t *testing.T) {
 		},
 	})
 
-	a.executeReviewFilter(context.Background(), model.Diff{NewPath: "a.go", Diff: "+code"}, "a.go")
+	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
 
 	comments := collector.CommentsForPath("a.go")
 	if len(comments) != 2 {
@@ -333,7 +391,7 @@ func TestExecuteReviewFilter_LLMError(t *testing.T) {
 		},
 	})
 
-	a.executeReviewFilter(context.Background(), model.Diff{NewPath: "a.go", Diff: "+x"}, "a.go")
+	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
 
 	comments := collector.CommentsForPath("a.go")
 	if len(comments) != 1 {
@@ -341,7 +399,191 @@ func TestExecuteReviewFilter_LLMError(t *testing.T) {
 	}
 }
 
-func TestExecutePlanPhase(t *testing.T) {
+func TestExecuteReviewFilter_SkipFilter(t *testing.T) {
+	t.Run("AC-1: SkipFilter disables the filter", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
+		client := &fakeAgentClient{}
+		collector := tool.NewCommentCollector()
+		collector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
+
+		a := New(Args{
+			LLMClient:        client,
+			Model:            "test",
+			Session:          sess,
+			SkipFilter:       true,
+			CommentCollector: collector,
+			Template: template.Template{
+				ReviewFilterTask: &template.LlmConversation{
+					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}}"}},
+				},
+				MaxTokens:           10000,
+				MaxToolRequestTimes: 5,
+				MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
+			},
+		})
+
+		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+
+		if client.calls != 0 {
+			t.Errorf("no LLM calls expected when SkipFilter is true, got %d", client.calls)
+		}
+		comments := collector.CommentsForPath("a.go")
+		if len(comments) != 1 {
+			t.Errorf("comments should be unchanged when filter is skipped, got %d", len(comments))
+		}
+	})
+
+	t.Run("AC-2: All comments preserved when skipped", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
+		client := &fakeAgentClient{}
+		collector := tool.NewCommentCollector()
+		collector.Add(model.LlmComment{Path: "a.go", Content: "comment 1"})
+		collector.Add(model.LlmComment{Path: "a.go", Content: "comment 2"})
+		collector.Add(model.LlmComment{Path: "a.go", Content: "comment 3"})
+
+		a := New(Args{
+			LLMClient:        client,
+			Model:            "test",
+			Session:          sess,
+			SkipFilter:       true,
+			CommentCollector: collector,
+			Template: template.Template{
+				ReviewFilterTask: &template.LlmConversation{
+					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}}"}},
+				},
+				MaxTokens:           10000,
+				MaxToolRequestTimes: 5,
+				MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
+			},
+		})
+
+		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+
+		comments := collector.CommentsForPath("a.go")
+		if len(comments) != 3 {
+			t.Fatalf("expected 3 comments when filter is skipped, got %d", len(comments))
+		}
+	})
+
+	t.Run("AC-3: Default (no SkipFilter) still runs filter", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
+
+		client := &fakeAgentClient{
+			responses: []*llm.ChatResponse{{
+				Choices: []llm.Choice{{
+					Message: llm.ResponseMessage{
+						ToolCalls: []llm.ToolCall{{
+							ID:   "call_1",
+							Type: "function",
+							Function: llm.FunctionCall{
+								Name:      "report_incorrect_comments",
+								Arguments: `{"comment_ids":["c-1"]}`,
+							},
+						}},
+					},
+				}},
+				Usage: &llm.UsageInfo{PromptTokens: 10, CompletionTokens: 5},
+			}},
+		}
+
+		collector := tool.NewCommentCollector()
+		collector.Add(model.LlmComment{Path: "a.go", Content: "keep this"})
+		collector.Add(model.LlmComment{Path: "a.go", Content: "remove this"})
+
+		a := New(Args{
+			LLMClient:        client,
+			Model:            "test",
+			Session:          sess,
+			CommentCollector: collector,
+			Template: template.Template{
+				ReviewFilterTask: &template.LlmConversation{
+					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}} path={{path}} diff={{diff}}"}},
+				},
+				MaxTokens:           10000,
+				MaxToolRequestTimes: 5,
+				MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
+			},
+		})
+
+		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+code"}}}, nil)
+
+		if client.calls == 0 {
+			t.Error("LLM client should have been called when SkipFilter is false (default)")
+		}
+		comments := collector.CommentsForPath("a.go")
+		if len(comments) != 1 {
+			t.Errorf("expected 1 comment after filter, got %d", len(comments))
+		}
+	})
+
+	t.Run("AC-4: SkipFilter is reached when ReviewFilterTask is non-nil", func(t *testing.T) {
+		// After the nil-template guard, SkipFilter is the next early-return.
+		// With a non-nil ReviewFilterTask + zero comments, the function would
+		// normally fall through to the LLM call; SkipFilter must short-circuit it.
+		tmpDir := t.TempDir()
+		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
+		client := &fakeAgentClient{}
+		collector := tool.NewCommentCollector()
+		collector.Add(model.LlmComment{Path: "a.go", Content: "comment"})
+
+		a := New(Args{
+			LLMClient:        client,
+			Model:            "test",
+			Session:          sess,
+			SkipFilter:       true,
+			CommentCollector: collector,
+			Template: template.Template{
+				ReviewFilterTask: &template.LlmConversation{
+					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}}"}},
+				},
+				MaxTokens:           10000,
+				MaxToolRequestTimes: 5,
+				MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
+			},
+		})
+
+		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+
+		if client.calls != 0 {
+			t.Errorf("no LLM calls expected when SkipFilter is true, got %d", client.calls)
+		}
+		if len(collector.CommentsForPath("a.go")) != 1 {
+			t.Errorf("comments should be unchanged when filter is skipped")
+		}
+	})
+
+	t.Run("AC-5: Skip takes priority over no comments", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
+		client := &fakeAgentClient{}
+
+		a := New(Args{
+			LLMClient:  client,
+			Model:      "test",
+			Session:    sess,
+			SkipFilter: true,
+			Template: template.Template{
+				ReviewFilterTask: &template.LlmConversation{
+					Messages: []template.ChatMessage{{Role: "user", Content: "Filter: {{comments}}"}},
+				},
+				MaxTokens:           10000,
+				MaxToolRequestTimes: 5,
+				MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "t"}}},
+			},
+		})
+
+		a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
+
+		if client.calls != 0 {
+			t.Errorf("no LLM calls expected when SkipFilter is true, got %d", client.calls)
+		}
+	})
+}
+
+func TestExecuteGroupPlanPhase(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
 
@@ -364,7 +606,10 @@ func TestExecutePlanPhase(t *testing.T) {
 			PlanTask: &template.LlmConversation{
 				Messages: []template.ChatMessage{
 					{Role: "system", Content: "You are a planner. Date: {{current_system_date_time}}"},
-					{Role: "user", Content: "Plan review for {{current_file_path}}. Rule: {{system_rule}}. Changes: {{change_files}}. Diff: {{diff}}. Background: {{requirement_background}}. Tools: {{plan_tools}}"},
+					// {{diffs}} (plural), not {{diff}}: the group plan phase renders every
+					// member's diff into one block and no longer substitutes the
+					// single-file {{current_file_path}}/{{diff}} pair.
+					{Role: "user", Content: "Plan review. Rule: {{system_rule}}. Changes: {{change_files}}. Diffs: {{diffs}}. Background: {{requirement_background}}. Tools: {{plan_tools}}"},
 				},
 			},
 			MaxTokens:           10000,
@@ -374,9 +619,17 @@ func TestExecutePlanPhase(t *testing.T) {
 	})
 	a.currentDate = "2025-06-26 10:00"
 
-	result, err := a.executePlanPhase(context.Background(), "main.go", "+new code", "helper.go", "check for bugs")
+	g := FileGroup{
+		Label: "core",
+		Diffs: []model.Diff{
+			{NewPath: "main.go", Diff: "+new code"},
+			{NewPath: "helper.go", Diff: "+helper code"},
+		},
+	}
+	result, err := a.executeGroupPlanPhase(context.Background(), g,
+		buildConcatenatedDiffs(g.Diffs), "other.go", "check for bugs")
 	if err != nil {
-		t.Fatalf("executePlanPhase: %v", err)
+		t.Fatalf("executeGroupPlanPhase: %v", err)
 	}
 	if result != "review plan output" {
 		t.Errorf("result = %q", result)
@@ -384,9 +637,81 @@ func TestExecutePlanPhase(t *testing.T) {
 	if a.TotalInputTokens() != 20 {
 		t.Errorf("TotalInputTokens = %d, want 20", a.TotalInputTokens())
 	}
+	// The plan record is filed under the group key, not any single member, so the
+	// retry report and the resume checkpoint join on the same string.
+	if recs := sess.GetOrCreateFileSession("helper.go,main.go").TaskRecords[session.PlanTask]; len(recs) != 1 {
+		t.Errorf("group file session holds %d plan records, want 1", len(recs))
+	}
 }
 
-func TestExecutePlanPhase_LLMError(t *testing.T) {
+type planReferenceProvider struct{ calls int }
+
+func (p *planReferenceProvider) Tool() tool.Tool { return tool.FileRead }
+func (p *planReferenceProvider) Execute(context.Context, map[string]any) (string, error) {
+	p.calls++
+	return "unexpected read", nil
+}
+
+func TestPlanToolReferencesRemainReferenceOnly(test *testing.T) {
+	tpl, err := template.LoadDefault()
+	if err != nil {
+		test.Fatal(err)
+	}
+	entries, err := toolsconfig.LoadDefault()
+	if err != nil {
+		test.Fatal(err)
+	}
+	references, err := toolsconfig.Resolve(entries, tpl.PlanTask.ToolReferences)
+	if err != nil {
+		test.Fatal(err)
+	}
+	response := agentTaskDoneResponse()
+	response.Choices[0].Message.ToolCalls[0].Function.Name = "file_read"
+	client := &filterRequestCaptureClient{response: response}
+	provider := &planReferenceProvider{}
+	registry := tool.NewRegistry()
+	registry.Register(provider)
+	tpl.MaxToolRequestTimes = 1
+	reviewer := New(Args{
+		Template:     *tpl,
+		Tools:        registry,
+		PlanToolDefs: references,
+		LLMClient:    client,
+		Model:        "test-model",
+		Session:      session.New(test.TempDir(), "main", "test-model", session.SessionOptions{}),
+	})
+	group := FileGroup{Label: "sample", Diffs: []model.Diff{{NewPath: "sample.go", Diff: "+package sample"}}}
+	if _, err := reviewer.executeGroupPlanPhase(context.Background(), group, "+package sample", "", ""); err != nil {
+		test.Fatal(err)
+	}
+	if client.calls != 1 || len(client.request.Tools) != 0 {
+		test.Fatalf("plan must remain a single request without callable tools: %+v", client.request)
+	}
+	content := client.request.Messages[0].ExtractText()
+	if !strings.Contains(content, formatToolDefs(references)) || strings.Contains(content, "{{plan_tools}}") {
+		test.Fatal("plan tool references were not rendered into the system prompt")
+	}
+	for _, name := range []string{"code_search", "file_read", "file_read_diff", "file_find"} {
+		if !strings.Contains(content, "- **"+name+"**:") {
+			test.Errorf("missing plan reference %s", name)
+		}
+	}
+	for _, name := range []string{"task_done", "code_comment"} {
+		if strings.Contains(content, "- **"+name+"**:") {
+			test.Errorf("unexpected plan reference %s", name)
+		}
+	}
+
+	if provider.calls != 0 {
+		test.Fatal("plan executed a reference-only tool")
+	}
+	completed, _, err := reviewer.runner.RunMainTask(context.Background(), []llm.Message{llm.NewTextMessage("user", "review")}, "sample.go")
+	if err != nil || completed || provider.calls != 0 {
+		test.Fatalf("tool references granted main execution: completed=%v, calls=%d, err=%v", completed, provider.calls, err)
+	}
+}
+
+func TestExecuteGroupPlanPhase_LLMError(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
 
@@ -398,7 +723,7 @@ func TestExecutePlanPhase_LLMError(t *testing.T) {
 		Session:   sess,
 		Template: template.Template{
 			PlanTask: &template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "{{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "{{diffs}}"}},
 			},
 			MaxTokens:           10000,
 			MaxToolRequestTimes: 5,
@@ -406,7 +731,8 @@ func TestExecutePlanPhase_LLMError(t *testing.T) {
 		},
 	})
 
-	_, err := a.executePlanPhase(context.Background(), "a.go", "+x", "", "")
+	g := FileGroup{Label: "single", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}
+	_, err := a.executeGroupPlanPhase(context.Background(), g, buildConcatenatedDiffs(g.Diffs), "", "")
 	if err != nil {
 		t.Logf("expected no-error from empty response, got: %v", err)
 	}
@@ -428,18 +754,18 @@ func TestExecuteSubtask_EmptyMainTask(t *testing.T) {
 	})
 	a.currentDate = "2025-06-26 10:00"
 
-	completed, skipReason, err := a.executeSubtask(context.Background(), model.Diff{NewPath: "a.go", Diff: "+x", Insertions: 1})
+	completed, stop, err := a.executeGroupSubtask(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x", Insertions: 1}}})
 	if err == nil {
 		t.Fatal("expected error for empty main_task messages")
 	}
 	if completed {
 		t.Fatal("empty main_task should not complete review")
 	}
-	if skipReason != "" {
-		t.Fatalf("skipReason = %q, want empty on error", skipReason)
+	if stop != nil {
+		t.Fatalf("stop = %+v, want nil on error", stop)
 	}
-	if !strings.Contains(err.Error(), "main_task.messages is empty") {
-		t.Errorf("unexpected error: %v", err)
+	if !errors.Is(err, errMainTaskEmpty) {
+		t.Errorf("expected errMainTaskEmpty sentinel via errors.Is, got: %v", err)
 	}
 }
 
@@ -456,7 +782,7 @@ func TestExecuteSubtask_TokenThresholdExceeded(t *testing.T) {
 			MaxToolRequestTimes: 5,
 			MainTask: template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: "Review: {{diff}}"},
+					{Role: "user", Content: "Review: {{diffs}}"},
 				},
 			},
 		},
@@ -464,15 +790,21 @@ func TestExecuteSubtask_TokenThresholdExceeded(t *testing.T) {
 	a.currentDate = "2025-06-26 10:00"
 	a.diffs = []model.Diff{{NewPath: "a.go", Diff: strings.Repeat("code ", 200), Insertions: 100}}
 
-	completed, skipReason, err := a.executeSubtask(context.Background(), a.diffs[0])
+	completed, stop, err := a.executeGroupSubtask(context.Background(), FileGroup{Label: a.diffs[0].NewPath, Diffs: []model.Diff{a.diffs[0]}})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if completed {
 		t.Fatal("token-threshold skip should not complete review")
 	}
-	if skipReason == "" {
-		t.Fatal("expected skip reason for token-threshold skip")
+	if stop == nil {
+		t.Fatal("expected structured stop for token-threshold skip")
+	}
+	if stop.class != session.FailureBudget {
+		t.Errorf("stop.class = %q, want %q", stop.class, session.FailureBudget)
+	}
+	if stop.checkpoint == "" {
+		t.Error("expected checkpoint text for token-threshold skip")
 	}
 
 	warnings := a.Warnings()
@@ -526,12 +858,12 @@ func TestExecuteSubtask_WithPlanPhase(t *testing.T) {
 			PlanModeLineThreshold: 0,
 			PlanTask: &template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: "Plan for {{current_file_path}}: {{diff}}"},
+					{Role: "user", Content: "Plan for: {{diffs}}"},
 				},
 			},
 			MainTask: template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: "Review {{current_file_path}} with plan {{plan_guidance}}: {{diff}}"},
+					{Role: "user", Content: "Review with plan {{plan_guidance}}: {{diffs}}"},
 				},
 			},
 		},
@@ -542,15 +874,15 @@ func TestExecuteSubtask_WithPlanPhase(t *testing.T) {
 	a.currentDate = "2025-06-26 10:00"
 	a.diffs = []model.Diff{{NewPath: "main.go", OldPath: "main.go", Diff: "+new code", Insertions: 5}}
 
-	completed, skipReason, err := a.executeSubtask(context.Background(), a.diffs[0])
+	completed, stop, err := a.executeGroupSubtask(context.Background(), FileGroup{Label: a.diffs[0].NewPath, Diffs: []model.Diff{a.diffs[0]}})
 	if err != nil {
-		t.Fatalf("executeSubtask: %v", err)
+		t.Fatalf("executeGroupSubtask: %v", err)
 	}
 	if !completed {
 		t.Fatal("expected completed review")
 	}
-	if skipReason != "" {
-		t.Fatalf("skipReason = %q, want empty on completed review", skipReason)
+	if stop != nil {
+		t.Fatalf("stop = %+v, want nil on completed review", stop)
 	}
 }
 
@@ -565,22 +897,22 @@ func TestExecuteSubtask_ContextCancelled(t *testing.T) {
 		Template: template.Template{
 			MaxTokens:           10000,
 			MaxToolRequestTimes: 5,
-			MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{diff}}"}}},
+			MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{diffs}}"}}},
 		},
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	completed, skipReason, err := a.executeSubtask(ctx, model.Diff{NewPath: "a.go", Diff: "+x", Insertions: 1})
+	completed, stop, err := a.executeGroupSubtask(ctx, FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x", Insertions: 1}}})
 	if err == nil {
 		t.Fatal("expected error for cancelled context")
 	}
 	if completed {
 		t.Fatal("cancelled context should not complete review")
 	}
-	if skipReason != "" {
-		t.Fatalf("skipReason = %q, want empty on error", skipReason)
+	if stop != nil {
+		t.Fatalf("stop = %+v, want nil on error", stop)
 	}
 }
 
@@ -588,11 +920,21 @@ func TestExecuteReviewFilter_WithTimeout(t *testing.T) {
 	tmpDir := t.TempDir()
 	sess := session.New(tmpDir, "main", "test", session.SessionOptions{ReviewMode: "diff"})
 
-	filterResp := `[]`
 	client := &fakeAgentClient{
 		responses: []*llm.ChatResponse{{
-			Choices: []llm.Choice{{Message: llm.ResponseMessage{Content: &filterResp}}},
-			Usage:   &llm.UsageInfo{PromptTokens: 5, CompletionTokens: 2},
+			Choices: []llm.Choice{{
+				Message: llm.ResponseMessage{
+					ToolCalls: []llm.ToolCall{{
+						ID:   "call_1",
+						Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "approve_all_comments",
+							Arguments: `{}`,
+						},
+					}},
+				},
+			}},
+			Usage: &llm.UsageInfo{PromptTokens: 5, CompletionTokens: 2},
 		}},
 	}
 
@@ -606,7 +948,6 @@ func TestExecuteReviewFilter_WithTimeout(t *testing.T) {
 		CommentCollector: collector,
 		Template: template.Template{
 			ReviewFilterTask: &template.LlmConversation{
-				Timeout:  30,
 				Messages: []template.ChatMessage{{Role: "user", Content: "{{comments}} {{path}} {{diff}}"}},
 			},
 			MaxTokens:           10000,
@@ -615,7 +956,7 @@ func TestExecuteReviewFilter_WithTimeout(t *testing.T) {
 		},
 	})
 
-	a.executeReviewFilter(context.Background(), model.Diff{NewPath: "a.go", Diff: "+x"}, "a.go")
+	a.executeGroupReviewFilter(context.Background(), FileGroup{Label: "a.go", Diffs: []model.Diff{{NewPath: "a.go", Diff: "+x"}}}, nil)
 
 	comments := collector.CommentsForPath("a.go")
 	if len(comments) != 1 {
@@ -634,16 +975,20 @@ func TestDispatchSubtasks_AllFilteredBySize(t *testing.T) {
 		Template: template.Template{
 			MaxTokens:           10,
 			MaxToolRequestTimes: 5,
-			MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{diff}}"}}},
+			MainTask:            template.LlmConversation{Messages: []template.ChatMessage{{Role: "user", Content: "{{diffs}}"}}},
 		},
 	})
 	a.diffs = []model.Diff{
 		{NewPath: "big.go", Diff: strings.Repeat("word ", 500), Insertions: 100},
 	}
 
-	_, err := a.dispatchSubtasks(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "all diffs filtered out") {
-		t.Errorf("expected 'all diffs filtered out' error, got: %v", err)
+	// All diffs oversized ⇒ nothing selected ⇒ skipped run, not a hard error.
+	comments, err := a.dispatchSubtasks(context.Background())
+	if err != nil {
+		t.Errorf("all-filtered-by-size should be a skipped run (nil error), got: %v", err)
+	}
+	if len(comments) != 0 {
+		t.Errorf("expected no comments for a skipped run, got %d", len(comments))
 	}
 }
 
@@ -669,5 +1014,78 @@ func TestDispatchSubtasks_AllFailed(t *testing.T) {
 	_, err := a.dispatchSubtasks(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "failed") {
 		t.Errorf("expected failure error, got: %v", err)
+	}
+}
+
+// classifyItemError maps a per-file review error to a coverage FailureClass and a
+// static, leak-free reason. The mapping must recognize the sentinels through
+// wrapping (errors.Is), and the reason must never echo the raw error text.
+func TestClassifyItemError(t *testing.T) {
+	const secret = "token=sk-LEAKED-SECRET absolute /home/alice/x"
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantClass session.FailureClass
+	}{
+		{"deadline", context.DeadlineExceeded, session.FailureTimeout},
+		{"deadline_wrapped", fmt.Errorf("review %s: %w", secret, context.DeadlineExceeded), session.FailureTimeout},
+		{"request_timeout", fmt.Errorf("%w: %w", llm.ErrRequestTimeout, context.DeadlineExceeded), session.FailureTimeout},
+		{"cancelled", context.Canceled, session.FailureCancelled},
+		{"cancelled_wrapped", fmt.Errorf("aborted %s: %w", secret, context.Canceled), session.FailureCancelled},
+		{"main_task_empty", errMainTaskEmpty, session.FailureConfiguration},
+		{"main_task_empty_wrapped", fmt.Errorf("subtask %s: %w", secret, errMainTaskEmpty), session.FailureConfiguration},
+		{"default_provider", errors.New(secret), session.FailureProvider},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class, reason := classifyItemError(tc.err)
+			if class != tc.wantClass {
+				t.Errorf("class = %q, want %q", class, tc.wantClass)
+			}
+			if reason == "" {
+				t.Error("reason is empty; a static safe reason is required")
+			}
+			if errors.Is(tc.err, llm.ErrRequestTimeout) && !strings.Contains(reason, "OCR_LLM_TIMEOUT") {
+				t.Errorf("request timeout reason = %q", reason)
+			}
+			if errors.Is(tc.err, context.DeadlineExceeded) && !errors.Is(tc.err, llm.ErrRequestTimeout) && !strings.Contains(reason, "--timeout") {
+				t.Errorf("task deadline reason = %q", reason)
+			}
+			if strings.Contains(reason, "sk-LEAKED-SECRET") || strings.Contains(reason, "/home/alice") {
+				t.Errorf("reason leaked raw error text: %q", reason)
+			}
+		})
+	}
+}
+
+// classifyMainLoopStop keeps the unknown class for the empty-round and
+// compression exits, but each reason must name its trigger: in --format json
+// runs the manifest reason is the only stop diagnostic that leaves the runner,
+// so the three non-budget stops must not collapse into one string.
+func TestClassifyMainLoopStop(t *testing.T) {
+	reasons := make(map[string]llmloop.MainLoopStop)
+	for _, tc := range []struct {
+		name       string
+		stop       llmloop.MainLoopStop
+		wantClass  session.FailureClass
+		wantReason string
+	}{
+		{"max_rounds", llmloop.StopMaxRounds, session.FailureBudget, "reached the maximum tool-request rounds without finishing"},
+		{"empty_rounds", llmloop.StopEmptyRounds, session.FailureUnknown, "stopped after repeated rounds without a usable tool result"},
+		{"compression", llmloop.StopCompression, session.FailureUnknown, "stopped because context compression exceeded its threshold"},
+		{"none", llmloop.StopNone, session.FailureUnknown, "main task stopped before completing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class, reason := classifyMainLoopStop(tc.stop)
+			if class != tc.wantClass {
+				t.Errorf("class = %q, want %q", class, tc.wantClass)
+			}
+			if reason != tc.wantReason {
+				t.Errorf("reason = %q, want %q", reason, tc.wantReason)
+			}
+			if prev, dup := reasons[reason]; dup {
+				t.Errorf("reason %q is shared by %v and %v; stops must stay distinguishable", reason, prev, tc.stop)
+			}
+			reasons[reason] = tc.stop
+		})
 	}
 }

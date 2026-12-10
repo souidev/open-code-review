@@ -44,7 +44,7 @@ CI や TUI のない環境では、`ocr config set` で同じ設定に直接書�
 
 ```bash
 ocr config set provider                    anthropic
-ocr config set model                       claude-opus-4-6
+ocr config set model                       claude-opus-5-5
 ocr config set providers.anthropic.api_key sk-ant-xxxxxxxxxx
 ```
 
@@ -66,7 +66,7 @@ cd path/to/your-repo
 # ワークスペースモード —— staged + unstaged + untracked の変更をレビュー（デフォルト）
 ocr review
 
-# ブランチ区間 —— `main..feature-branch` をレビュー
+# ブランチ区間 —— main から分岐した後の feature-branch の変更をレビュー（マージベースモード）
 ocr review --from main --to feature-branch
 
 # 単一 commit —— その commit が導入した diff をレビュー

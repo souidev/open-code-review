@@ -1,13 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 import { TranslationKeys } from './types';
 
 export const zh: TranslationKeys = {
   // Navbar
   'navbar.features': '核心特性',
+  'navbar.menu': '菜单',
   'navbar.benchmark': '基准测试',
   'navbar.quickstart': '快速开始',
   'navbar.docs': '文档',
   'navbar.blog': '博客',
   'navbar.getStarted': '开始使用',
+
+  'providers.title': '内置主流模型服务商',
+  'providers.description': '配置 API Key 即可开始审查，也可接入兼容主流协议的私有模型服务。',
+  'providers.listLabel': '支持的模型品牌',
+  'providers.explore': '查看支持的模型服务商',
 
   // Hero
   'hero.title': 'AI 代码审查\n百万真实任务验证',
@@ -17,27 +26,36 @@ export const zh: TranslationKeys = {
   'hero.terminal': '终端',
   'hero.copied': '已复制',
   'hero.copyFailed': '复制失败',
+  'hero.installNpm': 'npm',
+  'hero.installBrew': 'Homebrew',
+  'hero.installMacOS': 'MacOS',
+  'hero.installLinux': 'Linux',
+  'hero.installWindows': 'Windows',
+  'hero.installMore': '更多',
+  'hero.allInstallOptions': '全部安装方式',
 
   // Error boundary
   'error.pageLoadFailed': '页面加载失败。',
   'error.reload': '重新加载',
 
+  // Not found
+  'notFound.title': '页面找不到了',
+  'notFound.description': '您访问的页面不存在或已被移动。',
+  'notFound.backHome': '返回首页',
+
   // Highlights
   'highlights.stat1Value': '20K+',
-  'highlights.stat1Label': '活跃用户',
+  'highlights.stat1Label': '内部活跃用户',
   'highlights.stat1Caption': '经阿里巴巴集团内部实战验证',
-  'highlights.stat2Value': '> 30%',
-  'highlights.stat2Label': '采纳率',
-  'highlights.stat2Caption': '经阿里巴巴集团内部实战验证',
-  'highlights.stat3Value': '1M+',
+  'highlights.stat2Value': '150K+',
+  'highlights.stat2Label': 'NPM 下载量',
+  'highlights.stat2Caption': 'npm 近 30 天真实下载',
+  'highlights.stat3Value': '5M+',
   'highlights.stat3Label': '真实任务',
   'highlights.stat3Caption': '已执行的代码审查任务',
   'highlights.stat4Value': '1/9',
   'highlights.stat4Label': 'TOKEN 成本',
   'highlights.stat4Caption': '对比 Claude Code · 1,000 个 PR',
-  'highlights.stat5Value': '25.10%',
-  'highlights.stat5Label': 'AACR-BENCH',
-  'highlights.stat5Caption': 'SEM.F1 基准得分',
 
   // Use Cases
   'usecases.sectionLabel': '使用场景',
@@ -59,21 +77,25 @@ export const zh: TranslationKeys = {
   'features.feat2Desc': '独立的行级评论定位模块，采用三级渐进式 LLM 策略精确定位到具体行号。独立的反思模块提前拦截幻觉和知识偏移。',
   'features.feat3Title': '多模型协议支持',
   'features.feat3Desc': '同时支持 Anthropic Messages API、OpenAI Chat Completions API 和 OpenAI Responses API。内置 Anthropic、OpenAI、DashScope、DeepSeek、Z.AI 等预设提供商，开箱即用，同时支持自定义模型端点用于私有化部署。',
-  'features.feat4Title': '动态并发处理',
-  'features.feat4Desc': '动态拆分子任务进行并行审查，支持可配置的 goroutine 工作线程（默认 8 个）。即使是大型变更集也能快速完成。',
+  'features.feat4Title': 'Effort 驱动的多轮递进审查',
+  'features.feat4Desc': 'Agent 审查深度可控：low 快速反馈，medium 兼顾质量与成本，high 用于不容遗漏的关键变更。档位越高，越会带着已发现的问题继续向更深处追问；当一轮探索不再产出新风险时自动收敛，不为深度支付多余成本。',
   'features.feat5Title': '智能记忆压缩',
   'features.feat5Desc': '专为代码审查构建的记忆压缩方案，采用三级分区（冻结/压缩/活跃）上下文管理，突破 Token 限制实现深度审查。',
   'features.feat6Title': '内置审查规则',
-  'features.feat6Desc': '经海量真实场景验证的审查规则，覆盖 Java、TypeScript、Go、Python、Kotlin、Rust、C++、C 等 10+ 种语言，包含 NPE、线程安全、XSS、SQL 注入等专项规则。',
+  'features.feat6Desc': '经海量真实场景验证的审查规则，覆盖 40+ 种语言与文件类型——Java、TypeScript、Go、Python、Kotlin、Rust、C/C++、Swift、Solidity、Verilog 等，内置 NPE、线程安全、XSS、SQL 注入等专项检查。',
 
   // Benchmark
   'benchmark.sectionLabel': '公开基准测试',
+  'benchmark.leaderboard': '评测榜单',
+  'benchmark.edition': '评测版本',
+  'benchmark.latest': '最新',
+  'benchmark.bestScore': '最高 F1',
   'benchmark.title': '80+ 位资深工程师交叉验证',
   'benchmark.subtitle': '一个真实世界的 CodeReview 基准测试，从 50 个热门开源仓库中精选，包含 200 个真实 Pull Request，覆盖 10 种编程语言、多样的问题类型和不同规模的变更集。',
-  'benchmark.colRank': '排名',
+  'benchmark.colRank': '排名(F1)',
   'benchmark.colModel': '模型',
   'benchmark.colSource': '来源',
-  'benchmark.colF1': 'F1',
+  'benchmark.allSources': '全部',
   'benchmark.colPrecision': '精确率',
   'benchmark.colRecall': '召回率',
   'benchmark.colAvgTime': '平均耗时',
@@ -102,6 +124,7 @@ export const zh: TranslationKeys = {
 
   // Footer
   'footer.brand': 'Open Code Review',
+  'footer.contact': '联系我们',
   'footer.copyright': '© 2026 版权所有。保留所有权利。',
 
   // Docs Page
@@ -159,6 +182,8 @@ export const zh: TranslationKeys = {
   'docs.reviewAgentDesc': '仅输出最终摘要，不显示执行过程，适用于自动化流水线。',
   'docs.reviewPreviewLabel': 'Dry-Run 预览',
   'docs.reviewPreviewDesc': '列出将被审查的文件及统计信息（文件总数、变更行数），但不调用 LLM，不产生费用 —— 适合在正式审查前确认范围。',
+  'docs.reviewToggles': '审查阶段开关：--no-filter',
+  'docs.reviewTogglesFilterDesc': '保留所有评审评论，并跳过每个文件的 REVIEW_FILTER_TASK LLM 后处理调用。',
   'docs.reviewFlags': '参数参考',
   'docs.reviewFlagCol1': '参数',
   'docs.reviewFlagCol2': '描述',
@@ -166,7 +191,7 @@ export const zh: TranslationKeys = {
   'docs.reviewFlag1Desc': '指定要审查的提交哈希',
   'docs.reviewFlag2Desc': '起始引用（差异起点）',
   'docs.reviewFlag3Desc': '目标引用（差异终点）',
-  'docs.reviewFlag4Desc': '输出格式：text 或 json',
+  'docs.reviewFlag4Desc': '输出格式：text、json 或 sarif',
   'docs.reviewFlag5Desc': 'Git 仓库根目录',
   'docs.reviewFlag5Default': '当前目录',
   'docs.reviewFlag6Desc': '审查规则 JSON 文件路径',
@@ -177,7 +202,7 @@ export const zh: TranslationKeys = {
   'docs.reviewFlag10Desc': '每个文件的最大工具调用轮数；仅当大于模板默认值时生效',
   'docs.reviewFlag10Default': '内置',
   'docs.reviewFlag11Desc': '最大并发 git 子进程数',
-  'docs.reviewNote': '注意：<code>--from/--to</code> 和 <code>--commit</code> 不能同时使用。指定 <code>--from</code> 时，<code>--to</code> 也必须指定。',
+  'docs.reviewNote': '注意：<code>--from/--to</code> 和 <code>--commit</code> 不能同时使用。只指定 <code>--from</code> 时，目标默认为 <code>HEAD</code>。',
   'docs.scanTitle': 'ocr scan',
   'docs.scanDesc': '<code>ocr scan</code> 审查整个文件而非 diff —— 无需 Git 历史或有意义的差异。适用于审计不熟悉的代码库、迁移前的目录扫描，或任何没有可比对内容的项目。',
   'docs.scanVsTitle': 'ocr scan 与 ocr review 的区别',
@@ -222,7 +247,7 @@ export const zh: TranslationKeys = {
   'docs.scanFlag6Desc': '跳过按批次的 DEDUP_TASK',
   'docs.scanFlag7Desc': '跳过运行结束后的 PROJECT_SUMMARY_TASK',
   'docs.scanFlag8Desc': '批处理策略：none | by-language | by-directory',
-  'docs.scanFlag9Desc': '输出格式：text 或 json',
+  'docs.scanFlag9Desc': '输出格式：text、json 或 sarif',
   'docs.scanFlag10Desc': '最大并发文件扫描数',
   'docs.scanFlag11Desc': '并发任务超时时间（分钟）',
   'docs.scanFlag12Desc': '输出受众：human（显示进度）或 agent（仅摘要）',
@@ -231,8 +256,6 @@ export const zh: TranslationKeys = {
   'docs.scanFlag14Default': '内置',
   'docs.scanFlag15Desc': '最大并发 git 子进程数',
   'docs.scanFlag16Desc': '自定义 JSON 审查规则的路径',
-  'docs.scanFlag17Desc': '自定义 JSON 工具配置的路径',
-  'docs.scanFlag17Default': '内置',
   'docs.scanFlag18Desc': '要扫描的仓库或目录根路径',
   'docs.scanFlag18Default': '当前目录',
   'docs.scanNote': '注意：<code>--max-tools</code> 仅会提高扫描模板中按文件的工具调用预算 —— 当设置值低于模板默认值时不生效。',
@@ -270,6 +293,7 @@ export const zh: TranslationKeys = {
   'docs.sidebar.configuration': '配置',
   'docs.sidebar.cliReference': 'CLI 参考',
   'docs.sidebar.reviewRules': '评审规则',
+  'docs.sidebar.reviewingRequirements': '结合需求进行评审',
   'docs.sidebar.architecture': '架构',
   'docs.sidebar.tools': '工具',
   'docs.sidebar.mcp': 'MCP 服务器',
@@ -280,13 +304,21 @@ export const zh: TranslationKeys = {
   'docs.sidebar.claudeCode': 'Command（Claude Code）',
   'docs.sidebar.delegate': '委托模式',
   'docs.sidebar.cicd': 'CI/CD',
+  'docs.sidebar.acp': 'ACP',
+  'docs.sidebar.copilotCli': 'Copilot CLI',
   'docs.sidebar.contributing': '贡献',
   'docs.sidebar.faq': 'FAQ',
+  'docs.sidebar.chatgptPreview': 'ChatGPT 登录预览版',
   'docs.search.placeholder': '搜索...',
   'docs.search.noResults': '未找到结果',
   'docs.search.hint.select': '选择',
   'docs.search.hint.open': '打开',
   'docs.search.hint.close': '关闭',
+  'docs.content.loading': '文档加载中...',
+  'docs.content.loadError': '文档内容加载失败。',
+  'docs.content.retry': '重试',
+  'docs.search.loading': '搜索中...',
+  'docs.search.loadError': '搜索内容加载失败。',
 
   // Blog
   'blog.title': '博客',

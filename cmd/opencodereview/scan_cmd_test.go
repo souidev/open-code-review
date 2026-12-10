@@ -1,42 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/llm"
+	"github.com/alibaba/open-code-review/internal/tool"
 )
 
-func TestExcludeToolDef(t *testing.T) {
-	defs := []llm.ToolDef{
-		{Type: "function", Function: llm.FunctionDef{Name: "task_done"}},
-		{Type: "function", Function: llm.FunctionDef{Name: "file_read"}},
-		{Type: "function", Function: llm.FunctionDef{Name: "file_read_diff"}},
-		{Type: "function", Function: llm.FunctionDef{Name: "code_comment"}},
+func TestScanTemplateUsesEnvironmentLanguageWithoutConfig(t *testing.T) {
+	t.Setenv("OCR_LANGUAGE", "Chinese")
+
+	scanTpl, err := template.LoadScanDefault()
+	if err != nil {
+		t.Fatalf("LoadScanDefault: %v", err)
 	}
-	got := excludeToolDef(defs, "file_read_diff")
-	if len(got) != 3 {
-		t.Fatalf("expected 3 defs, got %d", len(got))
-	}
-	for _, d := range got {
-		if d.Function.Name == "file_read_diff" {
-			t.Errorf("file_read_diff should have been removed")
-		}
-	}
-	// Input slice must not be mutated.
-	if len(defs) != 4 {
-		t.Errorf("input slice was mutated: len=%d, want 4", len(defs))
+	scanTpl.ApplyLanguage(configuredLanguage(nil))
+
+	if !strings.Contains(scanTpl.MainTask.Messages[0].Content, "Chinese") {
+		t.Fatal("scan template did not apply OCR_LANGUAGE without a config file")
 	}
 }
 
-func TestExcludeToolDef_AbsentName(t *testing.T) {
-	defs := []llm.ToolDef{
-		{Type: "function", Function: llm.FunctionDef{Name: "task_done"}},
+func TestExecuteScanRejectsFileReadDiff(t *testing.T) {
+	freshOCRHome(t)
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		for _, def := range req.Tools {
+			if def.Function.Name == tool.FileReadDiff.Name() {
+				t.Error("scan exposed file_read_diff to the model")
+			}
+		}
+
+		response := `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"done","type":"function","function":{"name":"task_done","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
+		switch requests.Add(1) {
+		case 1:
+			response = `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"unexpected-diff","type":"function","function":{"name":"file_read_diff","arguments":"{\"path_array\":[\"main.go\"]}"}}]},"finish_reason":"tool_calls"}]}`
+		case 2:
+			rejected := false
+			for _, msg := range req.Messages {
+				if msg.Role == "tool" && msg.ToolCallID == "unexpected-diff" {
+					rejected = true
+					if msg.Content != tool.NotAvailableMsg {
+						t.Errorf("unexpected diff result: %v", msg.Content)
+					}
+				}
+			}
+			if !rejected {
+				t.Error("scan did not return a result for the unexpected diff call")
+			}
+		default:
+			t.Error("unexpected extra LLM request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(response)); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("OCR_LLM_URL", server.URL+"/v1/chat/completions")
+	t.Setenv("OCR_LLM_TOKEN", "test-token")
+	t.Setenv("OCR_LLM_MODEL", "test-model")
+	t.Setenv("OCR_LLM_PROTOCOL", "openai")
+	t.Setenv("OCR_USE_ANTHROPIC", "false")
+
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	got := excludeToolDef(defs, "does_not_exist")
-	if !reflect.DeepEqual(got, defs) {
-		t.Errorf("removing absent name should return identical content")
+	opts, err := parseScanFlags([]string{
+		"--repo", repoDir, "--path", "main.go", "--concurrency", "1",
+		"--no-plan", "--no-dedup", "--no-summary", "--format", "json", "--audience", "agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := captureStdout(t, func() {
+		if err := executeScan(opts); err != nil {
+			t.Errorf("executeScan: %v", err)
+		}
+	})
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("LLM requests = %d, want 2; output: %s", got, output)
 	}
 }
 
@@ -149,6 +211,16 @@ func TestParseScanFlags_RejectsNegativeMaxTokensBudget(t *testing.T) {
 	}
 }
 
+func TestParseScanFlags_RejectsNegativeMaxTokens(t *testing.T) {
+	_, err := parseScanFlags([]string{"--max-tokens", "-100"})
+	if err == nil {
+		t.Fatal("expected error for negative --max-tokens")
+	}
+	if !strings.Contains(err.Error(), "--max-tokens") {
+		t.Errorf("error message = %q; want it to mention --max-tokens", err.Error())
+	}
+}
+
 func TestParseScanFlags_BooleanFlags(t *testing.T) {
 	opts, err := parseScanFlags([]string{"--no-plan", "--no-dedup", "--no-summary", "--preview"})
 	if err != nil {
@@ -178,9 +250,38 @@ func TestParseScanFlags_ModelOverride(t *testing.T) {
 	}
 }
 
+func TestParseScanFlags_ProviderAndModelOverrides(t *testing.T) {
+	opts, err := parseScanFlags([]string{"--provider", "my-gateway", "--model", "llama-3-8b"})
+	if err != nil {
+		t.Fatalf("parseScanFlags: %v", err)
+	}
+	if opts.provider != "my-gateway" || opts.model != "llama-3-8b" {
+		t.Fatalf("provider=%q model=%q", opts.provider, opts.model)
+	}
+}
+
+func TestParseScanFlags_Resume(t *testing.T) {
+	opts, err := parseScanFlags([]string{"--resume", "session-123"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.resume != "session-123" {
+		t.Errorf("resume = %q, want session-123", opts.resume)
+	}
+}
+
+func TestParseScanFlags_PreviewWithResume(t *testing.T) {
+	_, err := parseScanFlags([]string{"--preview", "--resume", "session-123"})
+	if err == nil {
+		t.Fatal("expected error for --preview with --resume")
+	}
+	if !strings.Contains(err.Error(), "--preview and --resume") {
+		t.Errorf("error = %q; want preview/resume conflict", err.Error())
+	}
+}
+
 func TestParseScanFlags_AllStringFlags(t *testing.T) {
 	opts, err := parseScanFlags([]string{
-		"--tools", "/tmp/tools.json",
 		"--rule", "/tmp/rule.json",
 		"--repo", "/tmp/repo",
 		"--exclude", "*.md,*.txt",
@@ -191,9 +292,6 @@ func TestParseScanFlags_AllStringFlags(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
-	}
-	if opts.toolConfigPath != "/tmp/tools.json" {
-		t.Errorf("toolConfigPath = %q", opts.toolConfigPath)
 	}
 	if opts.rulePath != "/tmp/rule.json" {
 		t.Errorf("rulePath = %q", opts.rulePath)
@@ -224,6 +322,7 @@ func TestParseScanFlags_IntFlags(t *testing.T) {
 		"--timeout", "20",
 		"--max-tools", "50",
 		"--max-git-procs", "32",
+		"--max-tokens", "200000",
 		"--max-tokens-budget", "100000",
 	})
 	if err != nil {
@@ -232,14 +331,17 @@ func TestParseScanFlags_IntFlags(t *testing.T) {
 	if opts.concurrency != 16 {
 		t.Errorf("concurrency = %d", opts.concurrency)
 	}
-	if opts.perFileTimeout != 20 {
-		t.Errorf("perFileTimeout = %d", opts.perFileTimeout)
+	if opts.concurrentTaskTimeout != 20 {
+		t.Errorf("concurrentTaskTimeout = %d", opts.concurrentTaskTimeout)
 	}
 	if opts.maxTools != 50 {
 		t.Errorf("maxTools = %d", opts.maxTools)
 	}
 	if opts.maxGitProcs != 32 {
 		t.Errorf("maxGitProcs = %d", opts.maxGitProcs)
+	}
+	if opts.maxTokens != 200000 {
+		t.Errorf("maxTokens = %d", opts.maxTokens)
 	}
 	if opts.maxTokensBudget != 100000 {
 		t.Errorf("maxTokensBudget = %d", opts.maxTokensBudget)

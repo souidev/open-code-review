@@ -4,7 +4,7 @@ sidebar:
   order: 4
 ---
 
-Установить CLI `ocr` можно четырьмя способами.
+Установить CLI `ocr` можно пятью способами.
 
 ## npm (рекомендуется)
 
@@ -40,33 +40,69 @@ export OCR_NO_UPDATE=1
 npm uninstall -g @alibaba-group/open-code-review
 ```
 
+## Homebrew (macOS / Linux)
+
+```bash
+brew install open-code-review
+```
+
+Формула собирает `ocr` из исходников и устанавливает бинарник.
+
+Для обновления:
+
+```bash
+brew upgrade open-code-review
+```
+
 ## Скрипт установки (curl | sh)
 
 Установщик загружает бинарник из GitHub Release и проверяет его контрольную
 сумму. Он удобен для базовых образов CI и систем без графического интерфейса:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alibaba/open-code-review/main/install.sh | sh
+curl -fsSL https://open-codereview.ai/install.sh | sh
 ```
 
-Скрипт учитывает две переменные окружения:
+Скрипт учитывает три переменные окружения:
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `OCR_INSTALL_DIR` | `/usr/local/bin` | Куда положить бинарник `ocr`. |
 | `OCR_VERSION` | последний релиз | Закрепить конкретный тег релиза (например `v1.2.3`). |
+| `OCR_GITHUB_MIRROR` | не задана | Скачивать бинарник релиза и его контрольную сумму через зеркало GitHub (например `gh-proxy.com`). |
 
 Скрипт поддерживает `darwin` и `linux` на `amd64` / `arm64`.
+
+#### Использование зеркала GitHub
+
+В некоторых регионах доступ к GitHub может быть медленным. Задайте `OCR_GITHUB_MIRROR` как домен зеркала, чтобы загружать бинарник релиза и его контрольную сумму через него:
+
+```bash
+export OCR_GITHUB_MIRROR='YOUR_MIRROR_DOMAIN'
+```
+
+Значение должно быть «голым» доменом — без схемы `https://` и без завершающего слэша (`gh-proxy.com`, а не `https://gh-proxy.com/`). Оно используется как зеркало с *префиксом пути*: бинарник загружается с
+`https://<зеркало>/github.com/alibaba/open-code-review/releases/download/<версия>/…`.
+Зеркала с подменой домена (например, переписывающие `github.com` на `hub.example.org`) не подходят под эту форму — используйте зеркало с префиксом пути.
+
+Зеркало покрывает и бинарник релиза, и его контрольную сумму `sha256sum.txt`. Разрешение версии (когда `OCR_VERSION` не задана) по-прежнему обращается к GitHub API напрямую, а не к зеркалу. Чтобы полностью пропустить разрешение версии, закрепите версию:
+
+```bash
+export OCR_VERSION='v1.2.3'
+```
+
+> **Примечание по безопасности:** Зеркало — это сторонний сервис, поэтому при заданной `OCR_GITHUB_MIRROR` и бинарник, и его `sha256sum.txt` загружаются с зеркала. Это значит, что вредоносное зеркало может отдать подменённый бинарник вместе с подходящей контрольной суммой; в режиме зеркала гарантия целостности не действует. Если зеркало не заслуживает доверия, сверьте загруженный файл с оригинальным `sha256sum.txt` на [странице релизов](https://github.com/alibaba/open-code-review/releases).
 
 В Windows с PowerShell 5.1 или новее запустите PowerShell-установщик:
 
 ```powershell
-irm https://raw.githubusercontent.com/alibaba/open-code-review/main/install.ps1 | iex
+irm https://open-codereview.ai/install.ps1 | iex
 ```
 
-Установщик учитывает те же переменные `OCR_INSTALL_DIR` и `OCR_VERSION` (через
-`$env:OCR_INSTALL_DIR` / `$env:OCR_VERSION`). По умолчанию файлы устанавливаются
-в `%LOCALAPPDATA%\Programs\ocr`.
+Установщик учитывает те же переменные `OCR_INSTALL_DIR`, `OCR_VERSION` и
+`OCR_GITHUB_MIRROR` (через `$env:OCR_INSTALL_DIR` /
+`$env:OCR_VERSION` / `$env:OCR_GITHUB_MIRROR`). По умолчанию файлы
+устанавливаются в `%LOCALAPPDATA%\Programs\ocr`.
 
 ## Бинарник из GitHub Release
 
@@ -112,7 +148,7 @@ shasum -a 256 -c sha256sum.txt --ignore-missing
 
 #### Предварительные требования
 
-- [Go ≥ 1.25](https://go.dev/dl/)
+- [Go ≥ 1.26.10](https://go.dev/dl/)
 - [Git](https://git-scm.com/)
 - [Make](https://www.gnu.org/software/make/)
 
@@ -121,7 +157,7 @@ shasum -a 256 -c sha256sum.txt --ignore-missing
 ```bash
 git clone https://github.com/alibaba/open-code-review.git
 cd open-code-review
-make build              # пишет dist/opencodereview
+make build              # пишет dist/opencodereview (dist/opencodereview.exe в Windows)
 sudo cp dist/opencodereview /usr/local/bin/ocr
 ```
 
@@ -165,19 +201,35 @@ which ocr
 echo $PATH
 ```
 
+## Включение автодополнения оболочки (опционально)
+
+`ocr` поддерживает автодополнение по Tab для bash, zsh, fish и PowerShell.
+
+```bash
+# bash
+source <(ocr completion bash)
+
+# zsh
+ocr completion zsh > "${fpath[1]}/_ocr"
+```
+
+Подробности по fish, PowerShell и постоянной настройке см. в
+[CLI Reference](./cli-reference.md#ocr-completion).
+
+
 ## Где OCR хранит состояние
+
+Если переменная `OCR_HOME` не задана или пуста, CLI использует `~/.opencodereview`. Чтобы выбрать другой каталог, задайте абсолютный путь в `OCR_HOME` перед запуском OCR. Например, в macOS или Linux выполните `export OCR_HOME=/data/ocr`. В таблице `<storage>` обозначает выбранный каталог CLI. Расположение файлов проверки обновлений npm и правил проекта не меняется.
+
+Существующие данные не переносятся автоматически. Чтобы их сохранить, скопируйте конфигурацию и сессии в новый каталог перед переключением.
 
 | Путь | Содержимое |
 |---|---|
-| `~/.opencodereview/config.json` | LLM-эндпоинт, язык и настройки телеметрии (управляются через `ocr config set`). |
-| `~/.opencodereview/rule.json` | Необязательные глобальные правила ревью. |
-| `~/.opencodereview/sessions/<encoded-repo-path>/<session-id>.jsonl` | Журнал каждой сессии ревью в формате JSONL, используется `ocr viewer`. |
+| `<storage>/config.json` | LLM-эндпоинт, язык и настройки телеметрии (управляются через `ocr config set`). |
+| `<storage>/rule.json` | Необязательные глобальные правила ревью. |
+| `<storage>/sessions/<encoded-repo-path>/<session-id>.jsonl` | Журнал каждой сессии ревью в формате JSONL, используется `ocr viewer`. |
 | `~/.opencodereview/{last-update-check,update.lock,update-available}` | Состояние фоновой проверки обновлений npm-обёртки. Обёртка опрашивает наличие нового релиза (по умолчанию примерно раз в 18 мин) и печатает подсказку об обновлении. Отключить: `OCR_NO_UPDATE=1`; интервал: `OCR_UPDATE_INTERVAL` (минуты). Статический бинарник эти файлы не пишет. |
 | `<repo>/.opencodereview/rule.json` | Необязательный файл с правилами ревью для конкретного проекта. Его можно хранить в репозитории. |
-
-OCR не хранит постоянные данные за пределами `~/.opencodereview/`: исключение
-составляет временная загрузка бинарника при установке через npm. Удаление
-каталога полностью очищает локальные данные OCR.
 
 ## См. также
 

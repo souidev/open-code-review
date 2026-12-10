@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package mcp
 
 import (
@@ -75,6 +78,16 @@ func TestRegisterAll_SkipsReservedTools(t *testing.T) {
 	}
 	if _, ok := reg.Get("custom_tool"); !ok {
 		t.Error("expected custom_tool to be registered")
+	}
+}
+
+func TestRegisterAnalysisNamesInReview(t *testing.T) {
+	names := []string{"context_read", "submit_analysis"}
+	client := newTestClient("fixture", []*mcp.Tool{{Name: names[0]}, {Name: names[1]}})
+	registry := tool.NewRegistry()
+	RegisterAll(registry, client, names)
+	if got := CollectToolDefs([]*Client{client}, registry); len(got) != 2 {
+		t.Fatalf("missing Review MCP definitions: %+v", got)
 	}
 }
 

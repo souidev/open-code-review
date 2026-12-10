@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package main
 
 import (
@@ -265,6 +268,62 @@ func TestProviderTUI_ManualFormEscFromURLExitsForm(t *testing.T) {
 	}
 }
 
+func TestProviderTUI_ManualFormEscRefocusesPreviousInput(t *testing.T) {
+	tests := []struct {
+		name     string
+		fromStep manualStep
+		wantStep manualStep
+		focused  func(m providerTUIModel) bool
+		value    func(m providerTUIModel) string
+	}{
+		{
+			name:     "protocol back to url",
+			fromStep: manualStepProtocol,
+			wantStep: manualStepURL,
+			focused:  func(m providerTUIModel) bool { return m.manualURLInput.Focused() },
+			value:    func(m providerTUIModel) string { return m.manualURLInput.Value() },
+		},
+		{
+			name:     "auth token back to model",
+			fromStep: manualStepAuthToken,
+			wantStep: manualStepModel,
+			focused:  func(m providerTUIModel) bool { return m.manualModelInput.Focused() },
+			value:    func(m providerTUIModel) string { return m.manualModelInput.Value() },
+		},
+		{
+			name:     "auth header back to auth token",
+			fromStep: manualStepAuthHeader,
+			wantStep: manualStepAuthToken,
+			focused:  func(m providerTUIModel) bool { return m.manualTokenInput.Focused() },
+			value:    func(m providerTUIModel) string { return m.manualTokenInput.Value() },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newProviderTUI(&Config{}, "")
+			m.activeTab = tabManual
+			m.inManualForm = true
+			m.manualStep = tt.fromStep
+
+			result, _ := m.Update(escKey())
+			m2 := result.(providerTUIModel)
+			if m2.manualStep != tt.wantStep {
+				t.Fatalf("manualStep = %d, want %d", m2.manualStep, tt.wantStep)
+			}
+			if !tt.focused(m2) {
+				t.Fatal("previous step input should be focused after Esc")
+			}
+
+			result, _ = m2.Update(charKey('x'))
+			m3 := result.(providerTUIModel)
+			if got := tt.value(m3); !strings.Contains(got, "x") {
+				t.Errorf("input should accept typing after Esc: value = %q", got)
+			}
+		})
+	}
+}
+
 func TestProviderTUI_ManualFormEscRestoresOriginalValues(t *testing.T) {
 	cfg := &Config{
 		Llm: LlmConfig{
@@ -497,12 +556,12 @@ func TestProviderTUI_SessionModelPickSurvivesOfficialProviderSwitch(t *testing.T
 
 	result, _ := m.Update(enterKey())
 	m2 := result.(providerTUIModel)
-	m2.modelIdx = modelIdxForName(t, m2, "glm-5")
+	m2.modelIdx = modelIdxForName(t, m2, "glm-5.3")
 
 	result, _ = m2.Update(enterKey())
 	m3 := result.(providerTUIModel)
-	if got := m3.sessionModelPick["baidu-qianfan"]; got != "glm-5" {
-		t.Errorf("sessionModelPick = %q, want glm-5", got)
+	if got := m3.sessionModelPick["baidu-qianfan"]; got != "glm-5.3" {
+		t.Errorf("sessionModelPick = %q, want glm-5.3", got)
 	}
 
 	result, _ = m3.Update(escKey())
@@ -512,8 +571,8 @@ func TestProviderTUI_SessionModelPickSurvivesOfficialProviderSwitch(t *testing.T
 
 	result, _ = m5.Update(enterKey())
 	m6 := result.(providerTUIModel)
-	if got := m6.models()[m6.modelIdx]; got != "glm-5" {
-		t.Errorf("model cursor = %q, want glm-5", got)
+	if got := m6.models()[m6.modelIdx]; got != "glm-5.3" {
+		t.Errorf("model cursor = %q, want glm-5.3", got)
 	}
 }
 
@@ -1453,14 +1512,14 @@ func TestProviderTUI_OfficialTab_CustomModelInput_RejectsDuplicate(t *testing.T)
 
 func officialDashscopeModelTUI(t *testing.T, configPath string, extraModels []string) providerTUIModel {
 	t.Helper()
-	models := []string{"qwen3.7-max"}
+	models := []string{"qwen4-max"}
 	models = append(models, extraModels...)
 	cfg := &Config{
 		Provider: "dashscope",
-		Model:    "qwen3.7-max",
+		Model:    "qwen4-max",
 		Providers: map[string]ProviderEntry{
 			"dashscope": {
-				Model:  "qwen3.7-max",
+				Model:  "qwen4-max",
 				Models: models,
 			},
 		},
@@ -1538,8 +1597,8 @@ func TestProviderTUI_OfficialTab_DeleteUserAddedModel(t *testing.T) {
 		t.Error("confirmingDeleteModel should be false after y")
 	}
 	got := m3.existingCfg.Providers["dashscope"].Models
-	if len(got) != 1 || got[0] != "qwen3.7-max" {
-		t.Errorf("Models = %v, want [qwen3.7-max]", got)
+	if len(got) != 1 || got[0] != "qwen4-max" {
+		t.Errorf("Models = %v, want [qwen4-max]", got)
 	}
 	if !m3.savedInSession {
 		t.Error("savedInSession should be true after delete")
@@ -1550,13 +1609,13 @@ func TestProviderTUI_OfficialTab_DeleteUserAddedModel(t *testing.T) {
 		t.Fatalf("load disk config: %v", err)
 	}
 	if len(diskCfg.Providers["dashscope"].Models) != 1 {
-		t.Errorf("disk Models = %v, want [qwen3.7-max]", diskCfg.Providers["dashscope"].Models)
+		t.Errorf("disk Models = %v, want [qwen4-max]", diskCfg.Providers["dashscope"].Models)
 	}
 }
 
 func TestProviderTUI_OfficialTab_DeleteBuiltInModelIgnored(t *testing.T) {
 	m := officialDashscopeModelTUI(t, "", []string{"my-custom-model"})
-	m.modelIdx = modelIdxForName(t, m, "qwen3.7-max")
+	m.modelIdx = modelIdxForName(t, m, "qwen4-max")
 
 	result, _ := m.Update(dKey())
 	m2 := result.(providerTUIModel)
@@ -1567,10 +1626,10 @@ func TestProviderTUI_OfficialTab_DeleteBuiltInModelIgnored(t *testing.T) {
 
 func TestProviderTUI_OfficialTab_RegistryModelNotDeletable(t *testing.T) {
 	m := officialDashscopeModelTUI(t, "", []string{"my-custom-model"})
-	m.modelIdx = modelIdxForName(t, m, "qwen3.7-max")
+	m.modelIdx = modelIdxForName(t, m, "qwen4-max")
 
-	if m.isUserAddedOfficialModel("qwen3.7-max") {
-		t.Error("qwen3.7-max should not be user-added when it is in the registry")
+	if m.isUserAddedOfficialModel("qwen4-max") {
+		t.Error("qwen4-max should not be user-added when it is in the registry")
 	}
 
 	result, _ := m.Update(dKey())
@@ -1621,7 +1680,7 @@ func TestProviderTUI_CustomTab_ModelShowsDeleteHint(t *testing.T) {
 func TestProviderTUI_OfficialTab_UserAddedModelShowsDeleteHint(t *testing.T) {
 	m := officialDashscopeModelTUI(t, "", []string{"my-custom-model"})
 
-	m.modelIdx = modelIdxForName(t, m, "qwen3.7-max")
+	m.modelIdx = modelIdxForName(t, m, "qwen4-max")
 	got := stripANSI(m.View().Content)
 	if strings.Contains(got, "d Delete") {
 		t.Errorf("built-in model should not show d Delete hint; got:\n%s", got)
@@ -1638,10 +1697,10 @@ func TestProviderTUI_OfficialTab_DeleteModelPreservesActiveModel(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
 	m := officialDashscopeModelTUI(t, configPath, []string{"my-custom-model"})
-	m.existingCfg.Model = "qwen3.7-max"
+	m.existingCfg.Model = "qwen4-max"
 	m.existingCfg.Providers["dashscope"] = ProviderEntry{
-		Model:  "qwen3.7-max",
-		Models: []string{"qwen3.7-max", "my-custom-model"},
+		Model:  "qwen4-max",
+		Models: []string{"qwen4-max", "my-custom-model"},
 	}
 	m.modelIdx = modelIdxForName(t, m, "my-custom-model")
 
@@ -1650,11 +1709,11 @@ func TestProviderTUI_OfficialTab_DeleteModelPreservesActiveModel(t *testing.T) {
 	result, _ = m2.Update(yKey())
 	m3 := result.(providerTUIModel)
 
-	if m3.existingCfg.Providers["dashscope"].Model != "qwen3.7-max" {
-		t.Errorf("entry.Model = %q, want qwen3.7-max", m3.existingCfg.Providers["dashscope"].Model)
+	if m3.existingCfg.Providers["dashscope"].Model != "qwen4-max" {
+		t.Errorf("entry.Model = %q, want qwen4-max", m3.existingCfg.Providers["dashscope"].Model)
 	}
-	if m3.existingCfg.Model != "qwen3.7-max" {
-		t.Errorf("cfg.Model = %q, want qwen3.7-max", m3.existingCfg.Model)
+	if m3.existingCfg.Model != "qwen4-max" {
+		t.Errorf("cfg.Model = %q, want qwen4-max", m3.existingCfg.Model)
 	}
 }
 
@@ -1697,7 +1756,7 @@ func TestProviderTUI_OfficialTab_DeleteActiveUserModelClearsCfg(t *testing.T) {
 	m.existingCfg.Model = "my-custom-model"
 	m.existingCfg.Providers["dashscope"] = ProviderEntry{
 		Model:  "my-custom-model",
-		Models: []string{"qwen3.7-max", "my-custom-model"},
+		Models: []string{"qwen4-max", "my-custom-model"},
 	}
 	m.modelIdx = modelIdxForName(t, m, "my-custom-model")
 
@@ -2291,8 +2350,10 @@ func TestProviderTUI_OfficialApiKeyEmptyWithoutEnvBlocksEnter(t *testing.T) {
 	if m2.step != stepAPIKey {
 		t.Errorf("step = %d, want stepAPIKey", m2.step)
 	}
-	if m2.formError != "API key is required (or set $DASHSCOPE_API_KEY)" {
-		t.Errorf("formError = %q", m2.formError)
+	// The exact prose is pinned by TestApiKeyStepCanConfirm; this test covers the
+	// Enter-key wiring, so compare against the helper and never drift again.
+	if want := officialAPIKeyRequiredError(m2.currentProvider()); m2.formError != want {
+		t.Errorf("formError = %q, want %q", m2.formError, want)
 	}
 	if cmd != nil {
 		t.Error("Enter without key or env should not quit")
@@ -2354,8 +2415,10 @@ func TestProviderTUI_CustomExistingApiKeyEmptyBlocksEnter(t *testing.T) {
 	if m2.step != stepAPIKey {
 		t.Errorf("step = %d, want stepAPIKey", m2.step)
 	}
-	if m2.formError != "API key is required" {
-		t.Errorf("formError = %q, want %q", m2.formError, "API key is required")
+	// Prefix, not the full string: this test covers Enter-key gating, and the
+	// exact wording is pinned by TestApiKeyStepCanConfirm.
+	if !strings.HasPrefix(m2.formError, "API key is required") {
+		t.Errorf("formError = %q, want it to start with %q", m2.formError, "API key is required")
 	}
 	if cmd != nil {
 		t.Error("Enter with cleared key should not quit")
@@ -2426,7 +2489,7 @@ func TestProviderTUI_CancelIncompleteOfficialProviderSwitch_NoPersistedChanges(t
 		}
 	}
 	m.step = stepModel
-	m.modelIdx = modelIdxForName(t, m, "glm-5")
+	m.modelIdx = modelIdxForName(t, m, "glm-5.3")
 
 	result, _ := m.Update(enterKey())
 	m2 := result.(providerTUIModel)
@@ -2520,7 +2583,7 @@ func TestProviderTUI_OfficialModelChangeBlockedAtAPIKey_KeepsGlobalModel(t *test
 		}
 	}
 	m.step = stepModel
-	m.modelIdx = modelIdxForName(t, m, "claude-opus-4-7")
+	m.modelIdx = modelIdxForName(t, m, "claude-sonnet-5-5")
 
 	result, _ := m.Update(enterKey())
 	m2 := result.(providerTUIModel)
@@ -2600,6 +2663,7 @@ func TestProviderTUI_DeleteModelPreservesActiveModel(t *testing.T) {
 }
 
 func TestApplyCustomProviderConfigPreservesModelOrder(t *testing.T) {
+	isolateLLMConnectionTest(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
 	models := []string{"test-model", "test-model-2", "bbb", "aaa", "test-model-3"}
@@ -2643,6 +2707,7 @@ func TestApplyCustomProviderConfigPreservesModelOrder(t *testing.T) {
 }
 
 func TestApplyManualConfigNormalizesAuthHeader(t *testing.T) {
+	isolateLLMConnectionTest(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
 	cfg := &Config{}
@@ -2668,6 +2733,7 @@ func TestApplyManualConfigNormalizesAuthHeader(t *testing.T) {
 }
 
 func TestApplyCustomProviderConfigNormalizesAuthHeader(t *testing.T) {
+	isolateLLMConnectionTest(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
 	cfg := &Config{
@@ -2696,13 +2762,15 @@ func TestApplyCustomProviderConfigNormalizesAuthHeader(t *testing.T) {
 // --- protocol normalization / openai-responses support ---
 
 func TestCpProtocols_ContainsAllCanonicalNames(t *testing.T) {
-	// The slice drives both Custom and Manual forms — every canonical protocol
-	// must appear, in canonical order, so the TUI result() picks up the right
-	// string for each index.
+	// The Custom form offers every canonical protocol, in canonical order, so
+	// result() picks up the right string for each index. The Manual form writes
+	// llm.url + llm.auth_token and so omits bedrock, which uses neither; the two
+	// lists share their prefix, which is what keeps a single index helper honest.
 	want := []string{
 		llm.ProtocolAnthropic,
 		llm.ProtocolOpenAIChatCompletions,
 		llm.ProtocolOpenAIResponses,
+		llm.ProtocolAnthropicBedrock,
 	}
 	if len(cpProtocols) != len(want) {
 		t.Fatalf("cpProtocols has %d entries, want %d", len(cpProtocols), len(want))
@@ -2710,6 +2778,21 @@ func TestCpProtocols_ContainsAllCanonicalNames(t *testing.T) {
 	for i, p := range want {
 		if cpProtocols[i] != p {
 			t.Errorf("cpProtocols[%d] = %q, want %q", i, cpProtocols[i], p)
+		}
+	}
+
+	wantManual := want[:len(want)-1]
+	if len(manualProtocols) != len(wantManual) {
+		t.Fatalf("manualProtocols has %d entries, want %d", len(manualProtocols), len(wantManual))
+	}
+	for i, p := range wantManual {
+		if manualProtocols[i] != p {
+			t.Errorf("manualProtocols[%d] = %q, want %q", i, manualProtocols[i], p)
+		}
+	}
+	for _, p := range manualProtocols {
+		if p == llm.ProtocolAnthropicBedrock {
+			t.Error("manualProtocols offers bedrock; the llm block has no region, profile or use for its url and token")
 		}
 	}
 }
@@ -2726,6 +2809,7 @@ func TestCpProtocolIndex(t *testing.T) {
 		{"alias openai normalizes to chat-completions", "openai", 1},
 		{"alias OPENAI case-insensitive", "OPENAI", 1},
 		{"empty defaults to chat-completions", "", 1},
+		{"canonical bedrock", llm.ProtocolAnthropicBedrock, 3},
 		{"unknown defaults to chat-completions", "grpc", 1},
 	}
 	for _, tt := range tests {
@@ -2816,6 +2900,7 @@ func TestEnterEditCustomProvider_ProtocolIndex(t *testing.T) {
 // mirrored for the two protocols that have a boolean equivalent so older
 // binaries can still read the config.
 func TestApplyManualConfig_DoubleWritesProtocolAndUseAnthropic(t *testing.T) {
+	isolateLLMConnectionTest(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
 
@@ -2902,7 +2987,7 @@ func TestApplyManualConfig_DoubleWritesProtocolAndUseAnthropic(t *testing.T) {
 }
 
 // TestProviderTUIResult_ManualProtocolIsCanonical makes sure result() for the
-// Manual tab returns the canonical protocol name picked from cpProtocols.
+// Manual tab returns the canonical protocol name picked from manualProtocols.
 func TestProviderTUIResult_ManualProtocolIsCanonical(t *testing.T) {
 	cfg := &Config{}
 	m := newProviderTUI(cfg, "")
@@ -2912,11 +2997,77 @@ func TestProviderTUIResult_ManualProtocolIsCanonical(t *testing.T) {
 	m.manualModelInput.SetValue("m")
 	m.manualTokenInput.SetValue("t")
 
-	for i, want := range cpProtocols {
+	for i, want := range manualProtocols {
 		m.manualProtocolIdx = i
 		r := m.result()
 		if r.protocol != want {
 			t.Errorf("manualProtocolIdx=%d: result.protocol = %q, want %q", i, r.protocol, want)
 		}
+	}
+}
+
+func TestKeyCmdConfiguredHint(t *testing.T) {
+	got := keyCmdConfiguredHint("api_key_cmd")
+	want := "api_key_cmd is set; leave empty to keep using it."
+	if got != want {
+		t.Errorf("hint = %q, want %q", got, want)
+	}
+}
+
+// A provider configured only by command renders a blank API-key field, so
+// without this hint there is nothing on screen distinguishing "credential
+// already wired up" from "nothing configured".
+func TestProviderTUI_ViewAPIKey_ShowsAPIKeyCmdHint(t *testing.T) {
+	cfg := &Config{
+		Provider: "deepseek",
+		Model:    "deepseek-v4-flash",
+		Providers: map[string]ProviderEntry{
+			"deepseek": {APIKeyCmd: "op read op://dev/deepseek/key", Model: "deepseek-v4-flash"},
+		},
+	}
+	m := newProviderTUI(cfg, "")
+	m.activeTab = tabOfficial
+	for i, p := range m.providers {
+		if p.Name == "deepseek" {
+			m.officialIdx = i
+			break
+		}
+	}
+	m.step = stepAPIKey
+	m.loadExistingAPIKey()
+	m.apiKeyInput.Focus()
+
+	got := stripANSI(m.View().Content)
+	want := "api_key_cmd is set; leave empty to keep using it."
+	if !strings.Contains(got, want) {
+		t.Errorf("view missing api_key_cmd hint; want %q; got:\n%s", want, got)
+	}
+	// The command can carry an inlined secret, so it must not reach the screen.
+	if strings.Contains(got, "op read op://dev/deepseek/key") {
+		t.Errorf("view renders the api_key_cmd verbatim; got:\n%s", got)
+	}
+}
+
+func TestProviderTUI_ViewAPIKey_NoCmdHintWhenUnset(t *testing.T) {
+	cfg := &Config{
+		Provider: "deepseek",
+		Model:    "deepseek-v4-flash",
+		Providers: map[string]ProviderEntry{
+			"deepseek": {Model: "deepseek-v4-flash"},
+		},
+	}
+	m := newProviderTUI(cfg, "")
+	m.activeTab = tabOfficial
+	for i, p := range m.providers {
+		if p.Name == "deepseek" {
+			m.officialIdx = i
+			break
+		}
+	}
+	m.step = stepAPIKey
+	m.loadExistingAPIKey()
+
+	if got := stripANSI(m.View().Content); strings.Contains(got, "api_key_cmd is set") {
+		t.Errorf("view should not claim api_key_cmd is set when it is not; got:\n%s", got)
 	}
 }

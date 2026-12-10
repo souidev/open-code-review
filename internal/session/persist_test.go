@@ -1,12 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package session
 
 import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +19,41 @@ import (
 )
 
 func init() { UseTestSessions() }
+
+func TestWriterLocksBeforePublishingSession(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	repoDir := t.TempDir()
+	path, err := SessionFilePath(repoDir, "session-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := sessionLockPath(path)
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writer := &jsonlWriter{repoDir: repoDir, sessionID: "session-id"}
+	if err := writer.open(); err == nil || !strings.Contains(err.Error(), "open session lock") {
+		t.Fatalf("expected lock creation to fail first, got %v", err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.open(); err == nil || !strings.Contains(err.Error(), "open session file") {
+		t.Fatalf("expected session publication to fail, got %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("lock left after failed publication: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+		t.Fatalf("existing session changed: data=%q err=%v", data, err)
+	}
+}
 
 func TestEncodeRepoPath(t *testing.T) {
 	tests := []struct {
@@ -125,6 +165,37 @@ func readJSONLRecords(t *testing.T, path string) []map[string]any {
 	return records
 }
 
+func TestSessionRecordsIncludeLLMSource(t *testing.T) {
+	repoDir := t.TempDir()
+	sh := New(repoDir, "main", "test-model", SessionOptions{
+		ReviewMode: ReviewModeWorkspace,
+		LLMSource:  "Claude Code environment",
+	})
+	fs := sh.GetOrCreateFileSession("foo.go")
+	fs.AppendTaskRecord(MainTask, nil).SetError(fmt.Errorf("boom"), time.Second)
+	if err := sh.Finalize(); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+
+	records := readJSONLRecords(t, sessionJSONLPath(t, repoDir, sh.SessionID))
+	found := map[string]bool{}
+	for _, record := range records {
+		typeName, _ := record["type"].(string)
+		if typeName != "session_start" && typeName != "llm_error" {
+			continue
+		}
+		found[typeName] = true
+		if got := record["llmSource"]; got != "Claude Code environment" {
+			t.Errorf("%s llmSource = %v, want Claude Code environment", typeName, got)
+		}
+	}
+	for _, typeName := range []string{"session_start", "llm_error"} {
+		if !found[typeName] {
+			t.Errorf("missing %s record", typeName)
+		}
+	}
+}
+
 func sessionJSONLPath(t *testing.T, repoDir, sessionID string) string {
 	t.Helper()
 	home, err := os.UserHomeDir()
@@ -204,7 +275,7 @@ func TestSessionFilePermissions(t *testing.T) {
 	}
 
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 
 	repoDir := t.TempDir()
 	sessionID := generateUUID()
@@ -236,12 +307,122 @@ func TestSessionFilePermissions(t *testing.T) {
 	}
 }
 
+func TestFinalizeSurfacesWriterCreationErrorWithoutStdout(t *testing.T) {
+	tmpHome := t.TempDir()
+	setTestHome(t, tmpHome)
+
+	// A regular file at this path makes creation of the sessions directory fail
+	// deterministically on every platform.
+	if err := os.WriteFile(filepath.Join(tmpHome, ".opencodereview"), []byte("blocked"), 0o600); err != nil {
+		t.Fatalf("create blocking file: %v", err)
+	}
+
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	os.Stdout = w
+	sh := New(t.TempDir(), "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})
+	os.Stdout = oldStdout
+	if err := w.Close(); err != nil {
+		t.Fatalf("close stdout writer: %v", err)
+	}
+	stdout, readErr := io.ReadAll(r)
+	if closeErr := r.Close(); readErr == nil {
+		readErr = closeErr
+	}
+	if readErr != nil {
+		t.Fatalf("read captured stdout: %v", readErr)
+	}
+	if len(stdout) != 0 {
+		t.Fatalf("session creation failure wrote to stdout: %q", stdout)
+	}
+	if sh.HasPersistence() {
+		t.Fatal("session must not report persistence when writer creation failed")
+	}
+
+	err1 := sh.Finalize()
+	err2 := sh.Finalize()
+	for i, finalizeErr := range []error{err1, err2} {
+		if finalizeErr == nil || !strings.Contains(finalizeErr.Error(), "create session writer") {
+			t.Fatalf("Finalize call %d error = %v, want cached writer creation error", i+1, finalizeErr)
+		}
+	}
+}
+
+// TestFinalizeSurfacesWriteError verifies that when the session_end write fails,
+// Finalize returns that error instead of swallowing it,
+// so callers can surface a delivery failure rather than claim a clean run. We
+// force the failure by closing the underlying file out from under the buffered
+// writer; the Flush inside WriteSessionEnd then errors on the closed fd.
+func TestFinalizeSurfacesWriteError(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	repoDir := t.TempDir()
+	sh := New(repoDir, "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})
+	if sh.persist == nil || sh.persist.file == nil {
+		t.Fatal("expected an open persist writer")
+	}
+	if err := sh.persist.file.Close(); err != nil {
+		t.Fatalf("pre-close session file: %v", err)
+	}
+
+	if err := sh.Finalize(); err == nil {
+		t.Fatal("Finalize returned nil despite a write failure; persistence error was swallowed")
+	}
+}
+
+// TestFinalizeReplaysWriteErrorOnEveryCall verifies that every call observes the
+// cached write error instead of a later call falsely reporting success.
+func TestFinalizeReplaysWriteErrorOnEveryCall(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	repoDir := t.TempDir()
+	sh := New(repoDir, "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})
+	if sh.persist == nil || sh.persist.file == nil {
+		t.Fatal("expected an open persist writer")
+	}
+	if err := sh.persist.file.Close(); err != nil {
+		t.Fatalf("pre-close session file: %v", err)
+	}
+
+	err1 := sh.Finalize()
+	err2 := sh.Finalize()
+	if err1 == nil || err2 == nil {
+		t.Fatalf("every Finalize call must replay the write failure; got err1=%v err2=%v", err1, err2)
+	}
+}
+
+// TestFinalizeWritesSessionEndExactlyOnce verifies that repeated Finalize calls
+// do not append a second session_end record.
+func TestFinalizeWritesSessionEndExactlyOnce(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	repoDir := t.TempDir()
+	sh := New(repoDir, "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})
+	if err := sh.Finalize(); err != nil {
+		t.Fatalf("first finalize: %v", err)
+	}
+	if err := sh.Finalize(); err != nil {
+		t.Fatalf("second finalize: %v", err)
+	}
+
+	records := readJSONLRecords(t, sessionJSONLPath(t, repoDir, sh.SessionID))
+	n := 0
+	for _, r := range records {
+		if r["type"] == "session_end" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("session_end record count = %d, want exactly 1", n)
+	}
+}
+
 func TestSessionEndIncludesFailures(t *testing.T) {
 	repoDir := t.TempDir()
 	sh := New(repoDir, "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})
 
 	fs := sh.GetOrCreateFileSession("bar.go")
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		rec := &TaskRecord{Type: MainTask, RequestNo: i + 1, fileSession: fs}
 		rec.SetError(fmt.Errorf("error %d", i), time.Second)
 	}
@@ -330,16 +511,19 @@ func TestReviewItemResumeRoundTrip(t *testing.T) {
 	}
 }
 
-func TestResumeStateValidateOptionsRejectsMismatchedRange(t *testing.T) {
+func TestResumeStateValidateOptionsRejectsMismatchedMode(t *testing.T) {
 	state := &ResumeState{
 		SessionID:  "s1",
 		ReviewMode: ReviewModeRange,
 		DiffFrom:   "main",
 		DiffTo:     "feature",
 	}
-	err := state.ValidateOptions(SessionOptions{ReviewMode: ReviewModeRange, DiffFrom: "main", DiffTo: "other"})
-	if err == nil {
-		t.Fatal("expected mismatch error")
+	if err := state.ValidateOptions(SessionOptions{ReviewMode: ReviewModeCommit, DiffCommit: "abc123"}); err == nil {
+		t.Fatal("expected mode mismatch error")
+	}
+	// Differing ref text under the same mode is not a rejection reason.
+	if err := state.ValidateOptions(SessionOptions{ReviewMode: ReviewModeRange, DiffFrom: "main", DiffTo: "other"}); err != nil {
+		t.Errorf("ref text must not decide admission, got: %v", err)
 	}
 }
 
@@ -354,5 +538,50 @@ func TestResumeStateSessionStartKeepsRepoDirWhenCwdEmpty(t *testing.T) {
 
 	if state.RepoDir != "/repo/from/caller" {
 		t.Fatalf("RepoDir = %q, want caller-provided repo dir", state.RepoDir)
+	}
+}
+
+func TestScanPathScopeResumeRoundTrip(t *testing.T) {
+	repoDir := t.TempDir()
+	sh := New(repoDir, "main", "test-model", SessionOptions{
+		ReviewMode: ReviewModeFullScan,
+		ScanPaths:  []string{"./internal/scan/", "cmd/opencodereview"},
+	})
+	sh.RecordReviewItemDone("internal/scan/agent.go", "internal/scan/agent.go", "internal/scan/agent.go", "fp-scan", nil)
+	sh.Finalize()
+
+	state, err := LoadResumeState(repoDir, sh.SessionID)
+	if err != nil {
+		t.Fatalf("LoadResumeState: %v", err)
+	}
+	if !state.HasScanPathScope {
+		t.Fatal("HasScanPathScope = false, want true")
+	}
+	if err := state.ValidateScanOptions([]string{"cmd/opencodereview", "internal/scan"}); err != nil {
+		t.Fatalf("ValidateScanOptions: %v", err)
+	}
+	if err := state.ValidateScanOptions(nil); err == nil {
+		t.Fatal("expected whole-repo resume scope mismatch")
+	}
+}
+
+func TestWholeRepoScanPathScopeResumeRoundTrip(t *testing.T) {
+	repoDir := t.TempDir()
+	sh := New(repoDir, "main", "test-model", SessionOptions{ReviewMode: ReviewModeFullScan})
+	sh.RecordReviewItemDone("main.go", "main.go", "main.go", "fp-main", nil)
+	sh.Finalize()
+
+	state, err := LoadResumeState(repoDir, sh.SessionID)
+	if err != nil {
+		t.Fatalf("LoadResumeState: %v", err)
+	}
+	if !state.HasScanPathScope {
+		t.Fatal("HasScanPathScope = false, want true")
+	}
+	if err := state.ValidateScanOptions(nil); err != nil {
+		t.Fatalf("ValidateScanOptions whole repo: %v", err)
+	}
+	if err := state.ValidateScanOptions([]string{"internal/scan"}); err == nil {
+		t.Fatal("expected scoped resume mismatch")
 	}
 }

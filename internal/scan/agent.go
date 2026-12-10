@@ -1,13 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package scan
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	allowedext "github.com/alibaba/open-code-review/internal/config/allowlist"
 	"github.com/alibaba/open-code-review/internal/config/rules"
@@ -16,6 +22,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/model"
+	"github.com/alibaba/open-code-review/internal/reviewtask"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/stdout"
 	"github.com/alibaba/open-code-review/internal/telemetry"
@@ -45,14 +52,19 @@ type Args struct {
 	Tools                 *tool.Registry
 	MainToolDefs          []llm.ToolDef
 	CommentCollector      *tool.CommentCollector
-	CommentWorkerPool     *llmloop.CommentWorkerPool
+	CommentWorkerPool     *reviewtask.CommentWorkerPool
 	MaxConcurrency        int
 	ConcurrentTaskTimeout int
 	Model                 string
+	EndpointSource        string
 	Background            string
 	GitRunner             *gitcmd.Runner
 	Session               *session.SessionHistory
-	MaxFileSizeBytes      int64
+	// Resume is an optional read-only checkpoint index from a previous scan
+	// session.
+	Resume *session.ResumeState
+
+	MaxFileSizeBytes int64
 	// SkipPlan disables the PLAN_TASK pre-pass even when the template
 	// defines one. Set via the --no-plan CLI flag.
 	SkipPlan bool
@@ -76,6 +88,14 @@ func (a *Agent) planEnabled() bool {
 	return !a.args.SkipPlan && a.args.Template.PlanTask != nil && len(a.args.Template.PlanTask.Messages) > 0
 }
 
+func (a *Agent) planEnabledFor(it model.ScanItem) bool {
+	if !a.planEnabled() || it.IsBinary || it.Content == "" {
+		return false
+	}
+	threshold := a.args.Template.PlanModeLineThreshold
+	return threshold <= 0 || it.LineCount >= threshold
+}
+
 func (a *Agent) dedupEnabled() bool {
 	return !a.args.SkipDedup && a.args.Template.DedupTask != nil && len(a.args.Template.DedupTask.Messages) > 0
 }
@@ -85,16 +105,19 @@ func (a *Agent) summaryEnabled() bool {
 }
 
 // Agent orchestrates full-file code review. It delegates the per-file LLM
-// tool-use loop to llmloop.Runner and owns only scan-specific concerns
+// tool-use loop to reviewtask.Runner and owns only scan-specific concerns
 // (file enumeration, FULL_SCAN_TASK rendering, per-file filtering).
 type Agent struct {
-	args           Args
-	items          []model.ScanItem
-	currentDate    string
-	session        *session.SessionHistory
-	subtaskFailed  int64 // atomic
-	runner         *llmloop.Runner
-	projectSummary string // populated post-run by maybeRunProjectSummary
+	args             Args
+	items            []model.ScanItem
+	currentDate      string
+	session          *session.SessionHistory
+	subtaskFailed    int64 // atomic
+	runner           *reviewtask.Runner
+	resumeInfo       *session.ResumeInfo
+	scanFingerprints map[string]string
+	projectSummary   string      // populated post-run by maybeRunProjectSummary
+	budgetExceeded   atomic.Bool // set when the aggregate token budget stops dispatch or an in-flight task
 }
 
 // ProjectSummary returns the markdown project-level summary produced after
@@ -113,14 +136,17 @@ func NewAgent(args Args) *Agent {
 	}
 	if args.Session == nil {
 		args.Session = session.New(args.RepoDir, "", args.Model, session.SessionOptions{
-			ReviewMode: session.ReviewModeFullScan,
+			ReviewMode:  session.ReviewModeFullScan,
+			ScanPaths:   args.Paths,
+			ResumedFrom: resumedFromSession(args.Resume),
+			LLMSource:   args.EndpointSource,
 		})
 	}
 	a := &Agent{
 		args:    args,
 		session: args.Session,
 	}
-	a.runner = llmloop.NewRunner(llmloop.Deps{
+	a.runner = reviewtask.NewRunner(reviewtask.Deps{
 		LLMClient:         args.LLMClient,
 		Model:             args.Model,
 		Template:          toLoopTemplate(args.Template),
@@ -132,13 +158,17 @@ func NewAgent(args Args) *Agent {
 		// DiffLookup returns a synthetic Diff so the code_comment tool's
 		// line-number resolver (resolveFromFileContent) can match against
 		// the full file content of the scanned file.
-		DiffLookup: a.lookupDiff,
+		DiffLookup:      a.lookupDiff,
+		MaxTokensBudget: args.MaxTokensBudget,
+		// NewRequestMeta is deliberately left nil. The retry report describes
+		// ocr review; scan shares this Runner, and a nil factory is what keeps
+		// scan's requests out of the report. See llmloop.Deps.NewRequestMeta.
 	})
 	return a
 }
 
 // toLoopTemplate maps the scan-specific ScanTemplate onto the subset of
-// fields llmloop.Runner reads from template.Template. llmloop only needs
+// fields reviewtask.Runner reads from template.Template. The adapter only needs
 // MaxTokens / MaxToolRequestTimes / MemoryCompressionTask / ReLocationTask,
 // so we leave the diff-only fields (MainTask / PlanTask / ReviewFilterTask)
 // at their zero values.
@@ -146,6 +176,7 @@ func toLoopTemplate(s template.ScanTemplate) template.Template {
 	return template.Template{
 		MemoryCompressionTask: s.MemoryCompressionTask,
 		MaxTokens:             s.MaxTokens,
+		MaxCompletionTokens:   s.CompletionTokenLimit(),
 		MaxToolRequestTimes:   s.MaxToolRequestTimes,
 		ReLocationTask:        s.ReLocationTask,
 	}
@@ -154,12 +185,27 @@ func toLoopTemplate(s template.ScanTemplate) template.Template {
 // Session returns the session history associated with this Agent.
 func (a *Agent) Session() *session.SessionHistory { return a.session }
 
-// SessionID returns the current scan's session id, or "" when no session has been created.
+// SessionID returns the current scan's persisted session ID. It returns an empty
+// string when no session file exists.
 func (a *Agent) SessionID() string {
-	if a == nil || a.session == nil {
+	if a == nil || a.session == nil || !a.session.HasPersistence() {
 		return ""
 	}
 	return a.session.SessionID
+}
+
+// RunManifest returns nil because scan is intentionally outside the v1 run
+// manifest scope. It exists so review and scan can share the output pipeline
+// without synthesizing a manifest for scan.
+func (a *Agent) RunManifest() *session.RunManifest { return nil }
+
+// ResumeInfo returns resume metadata for output. Nil means this was not a resume run.
+func (a *Agent) ResumeInfo() *session.ResumeInfo {
+	if a.resumeInfo == nil {
+		return nil
+	}
+	info := *a.resumeInfo
+	return &info
 }
 
 // FilesReviewed returns the number of items included in this scan.
@@ -191,16 +237,80 @@ func (a *Agent) Warnings() []llmloop.AgentWarning { return a.runner.Warnings() }
 // ToolCalls returns per-tool call counts accumulated during scan.
 func (a *Agent) ToolCalls() map[string]int64 { return a.runner.ToolCalls() }
 
-// BudgetExceeded always returns false for scan. Scan self-limits via its own
-// token budget gate and MaxToolRequestTimes; the typed budget_exceeded status
-// and tool-call-budget plumbing are diff-review-path features (see
-// internal/agent). This method exists only so *scan.Agent satisfies the
-// cmd/opencodereview.ResultProvider interface, keeping scan's JSON output
-// unchanged (status stays success / completed_with_*).
-func (a *Agent) BudgetExceeded() bool { return false }
+// ToolFailures returns failed registered-tool calls accumulated during scan.
+func (a *Agent) ToolFailures() []llmloop.ToolFailureDetail { return a.runner.ToolFailures() }
+
+// BudgetExceeded reports whether the aggregate token budget gate stopped
+// dispatch before every file was reviewed. Diagnostic only: scan still returns
+// its partial comments and a nil error, and the value reaches output solely as
+// summary.budget_exceeded. Per-file MaxToolRequestTimes exhaustion does NOT set
+// it — that is an item-level outcome, not a run-level budget stop.
+func (a *Agent) BudgetExceeded() bool { return a.budgetExceeded.Load() }
 
 func (a *Agent) recordWarning(warningType, file, message string) {
 	a.runner.RecordWarning(warningType, file, message)
+}
+
+func (a *Agent) initScanFingerprints(items []model.ScanItem) {
+	if len(items) == 0 {
+		return
+	}
+	a.scanFingerprints = make(map[string]string, len(items))
+	for _, it := range items {
+		a.scanFingerprints[it.Path] = scanItemFingerprint(it)
+	}
+}
+
+func (a *Agent) scanItemFingerprint(it model.ScanItem) string {
+	if a != nil && a.scanFingerprints != nil {
+		if fingerprint := a.scanFingerprints[it.Path]; fingerprint != "" {
+			return fingerprint
+		}
+	}
+	return scanItemFingerprint(it)
+}
+
+func (a *Agent) initResumeInfo(items []model.ScanItem) {
+	resume := a.args.Resume
+	if resume == nil {
+		return
+	}
+	var reused int64
+	var rerun int64
+	for _, it := range items {
+		if _, ok := resume.Item(a.scanItemFingerprint(it)); ok {
+			reused++
+		} else {
+			rerun++
+		}
+	}
+	a.resumeInfo = &session.ResumeInfo{
+		ResumedFrom:   resume.SessionID,
+		ReusedFiles:   reused,
+		RerunFiles:    rerun,
+		PreviousModel: resume.Model,
+		CurrentModel:  a.args.Model,
+	}
+	fmt.Fprintf(stdout.Writer(), "[ocr] Resume %s: reusing %d file(s), reviewing %d file(s)\n", resume.SessionID, reused, rerun)
+}
+
+func (a *Agent) resumeItem(fingerprint string) (session.ResumeItem, bool) {
+	if a.args.Resume == nil {
+		return session.ResumeItem{}, false
+	}
+	return a.args.Resume.Item(fingerprint)
+}
+
+func scanItemFingerprint(it model.ScanItem) string {
+	sum := sha256.Sum256([]byte(session.ReviewModeFullScan + "\x00" + it.Path + "\x00" + it.Content))
+	return fmt.Sprintf("%x", sum)
+}
+
+func resumedFromSession(resume *session.ResumeState) string {
+	if resume == nil {
+		return ""
+	}
+	return resume.SessionID
 }
 
 // Run executes the full-scan pipeline: enumerate → filter → token-filter →
@@ -210,9 +320,17 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 		return nil, fmt.Errorf("scan template MAIN_TASK is missing or empty")
 	}
 
-	ctx, scanSpan := telemetry.StartSpan(ctx, "scan.enumerate")
+	// Base prompt-cache affinity key for any LLM request in this run that a
+	// task doesn't re-scope. Each task conversation (plan, per-file main
+	// loop, dedup, summary) refines it with llm.SessionTaskKey where it
+	// starts, so affinity keys stay per-conversation — the granularity
+	// provider prompt caches actually reuse prefixes at.
+	ctx = llm.ContextWithSessionKey(ctx, a.SessionID())
+
+	// Keep later scan work under the incoming parent, not the short-lived enumeration span.
+	enumerateCtx, scanSpan := telemetry.StartSpan(ctx, "scan.enumerate")
 	provider := NewProvider(a.args.RepoDir, a.args.Paths, a.args.GitRunner, a.args.MaxFileSizeBytes)
-	items, err := provider.Enumerate(ctx)
+	items, err := provider.Enumerate(enumerateCtx)
 	if err != nil {
 		scanSpan.End()
 		return nil, fmt.Errorf("enumerate files: %w", err)
@@ -221,12 +339,12 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	scanSpan.End()
 
 	a.items = items
-	a.injectScanContentMap()
 	a.args.Tools.Freeze()
 
 	totalDiscovered := len(a.items)
-	a.items = a.filterScanItems(a.items)
-	a.items = a.filterLargeScans(a.items)
+	decisions := a.selectScanItems(a.items)
+	a.logSelection(decisions)
+	a.items = selectedScanItems(decisions)
 
 	reviewable := len(a.items)
 	fmt.Fprintf(stdout.Writer(), "[ocr] full-scan: %d file(s) discovered, reviewing %d in %s\n",
@@ -235,12 +353,17 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	if reviewable == 0 {
 		fmt.Fprintln(stdout.Writer(), "[ocr] No reviewable files. Skipping scan.")
 		telemetry.Event(ctx, "scan.no.files")
-		a.session.Finalize()
+		// A clean skip still has to reach disk: if session_end never persisted,
+		// the skip cannot be claimed. Scan has no manifest builder, but the
+		// session_end delivery contract still applies.
+		if ferr := a.session.Finalize(); ferr != nil {
+			return []model.LlmComment{}, fmt.Errorf("finalize session: %w", ferr)
+		}
 		return []model.LlmComment{}, nil
 	}
 
 	// Pre-run cost projection so users aren't surprised by a large scan.
-	est := estimateCost(a.items, a.planEnabled(), a.dedupEnabled(), a.summaryEnabled())
+	est := estimateCost(a.items, a.planEnabledFor, a.dedupEnabled(), a.summaryEnabled())
 	fmt.Fprintf(stdout.Writer(), "[ocr] estimated cost: %s\n", est)
 	if a.args.MaxTokensBudget > 0 {
 		fmt.Fprintf(stdout.Writer(), "[ocr] token budget: %s (dispatch stops once exceeded)\n", humanTokens(a.args.MaxTokensBudget))
@@ -266,11 +389,27 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	// Project-level summary runs after all batches; never blocks return.
 	a.maybeRunProjectSummary(ctx, comments)
 
-	a.session.Finalize()
+	// Join background memory compression before anything finalizes the session.
+	// Those jobs are cancelled rather than awaited when a conversation ends, so
+	// their LLM request can still be in flight here; joining them ensures no
+	// background goroutine is left leaking or writing to a finalized session.
+	a.runner.WaitBackground()
+
+	// A persistence failure is a delivery error in its own right: when the scan
+	// also failed, both facts are reported (errors.Join) rather than letting the
+	// dispatch error hide the fact that session_end never reached disk.
+	if ferr := a.session.Finalize(); ferr != nil {
+		finalizeErr := fmt.Errorf("finalize session: %w", ferr)
+		if err != nil {
+			err = errors.Join(err, finalizeErr)
+		} else {
+			err = finalizeErr
+		}
+	}
 	return comments, err
 }
 
-// lookupDiff returns the synthetic Diff for a path, used by llmloop.Runner
+// lookupDiff returns the synthetic Diff for a path, used by reviewtask.Runner
 // to resolve code_comment line numbers against the scanned file content.
 func (a *Agent) lookupDiff(path string) *model.Diff {
 	for i := range a.items {
@@ -281,71 +420,75 @@ func (a *Agent) lookupDiff(path string) *model.Diff {
 	return nil
 }
 
-// injectScanContentMap fills the file_read_diff tool's DiffMap with full
-// file content keyed by path, so if the model calls it the tool returns
-// the whole file rather than failing.
-func (a *Agent) injectScanContentMap() {
-	m := make(map[string]string, len(a.items))
-	for i := range a.items {
-		it := &a.items[i]
-		if it.Path != "" {
-			m[it.Path] = it.Content
-		}
-	}
-	dm := tool.NewDiffMap(m)
-	if p, ok := a.args.Tools.Get(tool.FileReadDiff.Name()); ok {
-		if frd, ok := p.(*tool.FileReadDiffProvider); ok {
-			frd.SetDiffMap(dm)
-		}
-	}
+type scanSelection struct {
+	item   model.ScanItem
+	reason model.ExcludeReason
+	tokens int
 }
 
-// filterScanItems drops items that should not be reviewed under the standard
-// reviewability rules (binary, extension allowlist, user include/exclude,
-// default excluded paths).
-func (a *Agent) filterScanItems(items []model.ScanItem) []model.ScanItem {
-	var kept []model.ScanItem
-	skipped := 0
-	for _, it := range items {
-		if reason := a.whyExcluded(it); reason != model.ExcludeNone {
-			if it.IsBinary {
-				fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s — binary file\n", it.Path)
-			} else {
-				fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s — filtered by path/extension rules\n", it.Path)
-			}
-			skipped++
-			continue
-		}
-		kept = append(kept, it)
-	}
-	if skipped > 0 {
-		fmt.Fprintf(stdout.Writer(), "[ocr] Filtered %d file(s) by include/exclude rules\n", skipped)
-	}
-	return kept
-}
-
-// filterLargeScans drops items whose content exceeds 80% of MaxTokens.
-func (a *Agent) filterLargeScans(items []model.ScanItem) []model.ScanItem {
+// selectScanItems is the single pre-dispatch selection pass shared by Run and
+// Preview. Keep the size check after the normal reviewability rules so an item
+// has one stable exclusion reason and the two paths cannot drift.
+func (a *Agent) selectScanItems(items []model.ScanItem) []scanSelection {
 	limit := llmloop.PromptTokenLimit(a.args.Template.MaxTokens)
-	if limit <= 0 {
-		return items
-	}
-	var kept []model.ScanItem
-	skipped := 0
+	decisions := make([]scanSelection, 0, len(items))
 	for _, it := range items {
-		tokens := llm.CountTokens(it.Content)
-		if tokens > limit {
-			fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s (~%d tokens exceeds 80%% of max_tokens(%d))\n",
-				it.Path, tokens, a.args.Template.MaxTokens)
-			skipped++
-			continue
+		decision := scanSelection{
+			item:   it,
+			reason: a.whyExcluded(it),
 		}
-		kept = append(kept, it)
+		if decision.reason == model.ExcludeNone && limit > 0 {
+			decision.tokens = llm.CountTokens(it.Content)
+			if decision.tokens > limit {
+				decision.reason = model.ExcludeTooLarge
+			}
+		}
+		decisions = append(decisions, decision)
 	}
-	if skipped > 0 {
-		fmt.Fprintf(stdout.Writer(), "[ocr] Pre-filtered %d file(s) exceeding 80%% of max_tokens\n", skipped)
+	return decisions
+}
+
+func selectedScanItems(decisions []scanSelection) []model.ScanItem {
+	kept := make([]model.ScanItem, 0, len(decisions))
+	for _, decision := range decisions {
+		if decision.reason == model.ExcludeNone {
+			kept = append(kept, decision.item)
+		}
 	}
 	return kept
+}
+
+func (a *Agent) logSelection(decisions []scanSelection) {
+	staticSkipped := 0
+	for _, decision := range decisions {
+		if decision.reason == model.ExcludeNone || decision.reason == model.ExcludeTooLarge {
+			continue
+		}
+		if decision.item.IsBinary {
+			fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s — binary file\n", decision.item.Path)
+		} else if decision.reason == model.ExcludeSecret {
+			fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s — matches a built-in secret path\n", decision.item.Path)
+		} else {
+			fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s — filtered by path/extension rules\n", decision.item.Path)
+		}
+		staticSkipped++
+	}
+	if staticSkipped > 0 {
+		fmt.Fprintf(stdout.Writer(), "[ocr] Filtered %d file(s) by include/exclude rules\n", staticSkipped)
+	}
+
+	largeSkipped := 0
+	for _, decision := range decisions {
+		if decision.reason != model.ExcludeTooLarge {
+			continue
+		}
+		fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s (~%d tokens exceeds 80%% of max_tokens(%d))\n",
+			decision.item.Path, decision.tokens, a.args.Template.MaxTokens)
+		largeSkipped++
+	}
+	if largeSkipped > 0 {
+		fmt.Fprintf(stdout.Writer(), "[ocr] Pre-filtered %d file(s) exceeding 80%% of max_tokens\n", largeSkipped)
+	}
 }
 
 // whyExcluded mirrors agent.whyExcluded but for ScanItem inputs.
@@ -354,6 +497,11 @@ func (a *Agent) whyExcluded(it model.ScanItem) model.ExcludeReason {
 		return model.ExcludeBinary
 	}
 	path := it.Path
+	// Ahead of both user rules, matching internal/agent: no include glob can
+	// admit a credential path, and no user exclude can reclassify it. See #1240.
+	if allowedext.IsSecretPath(path) {
+		return model.ExcludeSecret
+	}
 	if a.args.FileFilter != nil && a.args.FileFilter.IsUserExcluded(path) {
 		return model.ExcludeUserRule
 	}
@@ -401,12 +549,14 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 	}
 
 	atomic.StoreInt64(&a.subtaskFailed, 0)
+	a.initScanFingerprints(a.items)
+	a.initResumeInfo(a.items)
 
 	strategy := a.resolveBatchStrategy()
 	batches := groupBatches(a.items, strategy, a.args.Template.BatchSize)
 	fmt.Fprintf(stdout.Writer(), "[ocr] scan dispatch: %d batch(es) by %s strategy\n", len(batches), strategy)
 
-	var dispatched int64
+	var dispatched, reused int64
 	for bi, batch := range batches {
 		if err := ctx.Err(); err != nil {
 			return a.args.CommentCollector.Comments(), err
@@ -415,22 +565,32 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 		// batch and feed them into the per-batch dedup hook.
 		batchStart := a.args.CommentCollector.Snapshot()
 
-		n, budgetHit, err := a.dispatchBatch(ctx, bi, batch)
+		n, budgetHit, checkpoints, err := a.dispatchBatch(ctx, bi, batch)
 		dispatched += n
+		for _, checkpoint := range checkpoints {
+			if checkpoint.reused {
+				reused++
+			}
+		}
 		if err != nil {
 			// ctx cancelled mid-batch: stop scheduling further batches but
 			// still return whatever we've collected so far.
+			// Persist completed items so the next resume does not scan them again.
+			a.recordBatchCheckpoints(checkpoints, batchStart, nil)
 			return a.args.CommentCollector.Comments(), err
 		}
 
 		// Drain async comment workers BEFORE dedup so all of this batch's
-		// comments are visible. CommentWorkerPool.Await is cumulative
-		// across batches — that's fine since batches are sequential here.
+		// comments are visible. recordBatchCheckpoints has its own Await for
+		// checkpoint correctness; this one keeps the dedup input complete.
+		// CommentWorkerPool.Await is cumulative across batches - that is fine
+		// since batches are sequential here.
 		if a.args.CommentWorkerPool != nil {
 			a.args.CommentWorkerPool.Await()
 		}
 
-		a.maybeRunDedup(ctx, bi, batchStart)
+		dedupCheckpoints := a.maybeRunDedup(ctx, bi, batchStart)
+		a.recordBatchCheckpoints(checkpoints, batchStart, dedupCheckpoints)
 
 		// The per-file budget gate inside dispatchBatch tripped — stop
 		// scheduling any remaining batches.
@@ -440,10 +600,60 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 	}
 
 	failed := atomic.LoadInt64(&a.subtaskFailed)
-	if failed > 0 && failed == dispatched {
-		return nil, fmt.Errorf("all %d file scan(s) failed — check your LLM configuration and API key", dispatched)
+	if failed > 0 && failed == dispatched && reused == 0 {
+		return a.args.CommentCollector.Comments(), fmt.Errorf("all %d file scan(s) failed — check your LLM configuration and API key", dispatched)
 	}
 	return a.args.CommentCollector.Comments(), nil
+}
+
+type batchCheckpoint struct {
+	item             model.ScanItem
+	reused           bool
+	originalComments []model.LlmComment
+}
+
+// recordBatchCheckpoints persists safe per-file comments after batch dedup.
+// New same-file groups use the canonical result. Reused items keep their source
+// checkpoint, and cross-file groups keep raw per-file comments so invalidating
+// one file cannot erase another file's finding on resume.
+func (a *Agent) recordBatchCheckpoints(
+	checkpoints []batchCheckpoint,
+	batchStart int,
+	dedupCheckpoints map[string][]model.LlmComment,
+) {
+	if len(checkpoints) == 0 {
+		return
+	}
+	if a.args.CommentWorkerPool != nil {
+		a.args.CommentWorkerPool.Await()
+	}
+	finalCommentsByPath := groupCommentsByPath(a.args.CommentCollector.Since(batchStart))
+	for _, checkpoint := range checkpoints {
+		fingerprint := a.scanItemFingerprint(checkpoint.item)
+		comments := finalCommentsByPath[checkpoint.item.Path]
+		if checkpoint.reused {
+			comments = checkpoint.originalComments
+			sourceSessionID := ""
+			if a.args.Resume != nil {
+				sourceSessionID = a.args.Resume.SessionID
+			}
+			a.session.RecordReviewItemReused(checkpoint.item.Path, checkpoint.item.Path, checkpoint.item.Path,
+				fingerprint, sourceSessionID, comments)
+			continue
+		}
+		if dedupCheckpoints != nil {
+			comments = dedupCheckpoints[checkpoint.item.Path]
+		}
+		a.session.RecordReviewItemDone(checkpoint.item.Path, checkpoint.item.Path, checkpoint.item.Path, fingerprint, comments)
+	}
+}
+
+func groupCommentsByPath(comments []model.LlmComment) map[string][]model.LlmComment {
+	byPath := make(map[string][]model.LlmComment)
+	for _, comment := range comments {
+		byPath[comment.Path] = append(byPath[comment.Path], comment)
+	}
+	return byPath
 }
 
 // resolveBatchStrategy reads the strategy from the scan template, defaulting
@@ -454,8 +664,9 @@ func (a *Agent) resolveBatchStrategy() BatchStrategy {
 
 // dispatchBatch fans out the files of a single batch concurrently and
 // blocks until they all finish (or ctx is cancelled). Returns the number
-// of files dispatched, whether the token budget was hit mid-batch, and
-// ctx.Err() if cancelled.
+// of files dispatched, whether the token budget was hit mid-batch, the
+// completed/reused files whose checkpoints need recording, and ctx.Err()
+// if cancelled.
 //
 // The budget gate is checked per file, right after acquiring the
 // concurrency slot and before launching the subtask: if the tokens already
@@ -463,7 +674,7 @@ func (a *Agent) resolveBatchStrategy() BatchStrategy {
 // budget, the file (and all remaining files in the batch) are skipped.
 // This keeps overrun bounded by roughly one in-flight file per worker,
 // instead of a whole batch as the coarse batch-level gate did.
-func (a *Agent) dispatchBatch(ctx context.Context, batchIdx int, batch []model.ScanItem) (int64, bool, error) {
+func (a *Agent) dispatchBatch(ctx context.Context, batchIdx int, batch []model.ScanItem) (int64, bool, []batchCheckpoint, error) {
 	concurrency := a.args.MaxConcurrency
 	if concurrency <= 0 {
 		concurrency = 8
@@ -472,23 +683,44 @@ func (a *Agent) dispatchBatch(ctx context.Context, batchIdx int, batch []model.S
 	timeout := time.Duration(a.args.ConcurrentTaskTimeout) * time.Minute
 
 	var (
-		wg         sync.WaitGroup
-		dispatched int64
-		budgetHit  bool
+		wg            sync.WaitGroup
+		dispatched    int64
+		budgetHit     bool
+		checkpointsMu sync.Mutex
+		checkpoints   []batchCheckpoint
 	)
 
 	for i := range batch {
+		it := batch[i]
+		fingerprint := a.scanItemFingerprint(it)
+		if item, ok := a.resumeItem(fingerprint); ok {
+			for _, cm := range item.Comments {
+				a.args.CommentCollector.Add(cm)
+			}
+			checkpointsMu.Lock()
+			checkpoints = append(checkpoints, batchCheckpoint{
+				item:             it,
+				reused:           true,
+				originalComments: item.Comments,
+			})
+			checkpointsMu.Unlock()
+			continue
+		}
+
 		// Per-file budget look-ahead. Stop before acquiring a slot so we
 		// don't even queue work that would blow the budget.
 		if a.args.MaxTokensBudget > 0 {
 			used := a.runner.TotalTokensUsed()
-			projected := used + estimateFileTokens(batch[i], a.planEnabled())
+			projected := used + estimateFileTokens(it, a.planEnabledFor)
 			if projected > a.args.MaxTokensBudget {
 				fmt.Fprintf(stdout.Writer(), "[ocr] token budget reached (used %s + next-file est ≈ %s > budget %s) — skipping %s and remaining files\n",
-					humanTokens(used), humanTokens(projected), humanTokens(a.args.MaxTokensBudget), batch[i].Path)
-				a.recordWarning("token_budget_reached", batch[i].Path,
+					humanTokens(used), humanTokens(projected), humanTokens(a.args.MaxTokensBudget), it.Path)
+				a.recordWarning("token_budget_reached", it.Path,
 					fmt.Sprintf("stopped in batch #%d: used %d tokens + next-file estimate exceeds budget %d", batchIdx, used, a.args.MaxTokensBudget))
 				budgetHit = true
+				// budgetHit is per-batch and dies with this call; the field is
+				// the run-level signal emitRunResult reads after Run returns.
+				a.budgetExceeded.Store(true)
 				break
 			}
 		}
@@ -497,12 +729,12 @@ func (a *Agent) dispatchBatch(ctx context.Context, batchIdx int, batch []model.S
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
-			return dispatched, budgetHit, ctx.Err()
+			return dispatched, budgetHit, checkpoints, ctx.Err()
 		}
 
 		dispatched++
 		wg.Add(1)
-		go func(it model.ScanItem) {
+		go func(it model.ScanItem, fingerprint string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
@@ -515,19 +747,33 @@ func (a *Agent) dispatchBatch(ctx context.Context, batchIdx int, batch []model.S
 				fileCtx = ctx
 			}
 
-			if err := a.executeSubtask(fileCtx, it); err != nil {
+			completedOK, skipReason, err := a.executeSubtask(fileCtx, it)
+			if err != nil {
 				atomic.AddInt64(&a.subtaskFailed, 1)
+				a.session.RecordReviewItemFailed(it.Path, it.Path, it.Path, fingerprint, err.Error())
 				fmt.Fprintf(stdout.Writer(), "[ocr] Scan subtask error for %s (batch #%d): %v\n", it.Path, batchIdx, err)
 				telemetry.ErrorEvent(fileCtx, "scan.subtask.error", err,
 					telemetry.AnyToAttr("file.path", it.Path),
 					telemetry.AnyToAttr("batch.index", batchIdx))
 				a.recordWarning("scan_subtask_error", it.Path, err.Error())
+				return
 			}
-		}(batch[i])
+			if !completedOK {
+				if skipReason != "" {
+					atomic.AddInt64(&a.subtaskFailed, 1)
+					a.session.RecordReviewItemFailed(it.Path, it.Path, it.Path, fingerprint, skipReason)
+					a.recordWarning("scan_subtask_error", it.Path, skipReason)
+				}
+				return
+			}
+			checkpointsMu.Lock()
+			checkpoints = append(checkpoints, batchCheckpoint{item: it})
+			checkpointsMu.Unlock()
+		}(it, fingerprint)
 	}
 
 	wg.Wait()
-	return dispatched, budgetHit, nil
+	return dispatched, budgetHit, checkpoints, nil
 }
 
 // executeSubtask runs the scan pipeline for one file:
@@ -536,22 +782,22 @@ func (a *Agent) dispatchBatch(ctx context.Context, batchIdx int, batch []model.S
 //     {{plan_guidance}}.
 //
 // Plan phase is skipped (and {{plan_guidance}} is filled with a "no plan"
-// sentinel) when Template.PlanTask is nil, args.SkipPlan is true, the file
-// is small enough that planning overhead outweighs gain, or the plan call
-// itself fails. Plan failure never blocks the main review — it falls back
-// to v1 (plan-less) behavior.
-func (a *Agent) executeSubtask(ctx context.Context, it model.ScanItem) error {
+// sentinel) when PLAN_TASK is missing, --no-plan is set, the file is binary
+// or empty, the file is below PLAN_MODE_LINE_THRESHOLD, or the plan call
+// fails. Plan failure never blocks the main review — it falls back to
+// plan-less behavior.
+func (a *Agent) executeSubtask(ctx context.Context, it model.ScanItem) (bool, string, error) {
 	ctx, span := telemetry.StartSpan(ctx, "scan.subtask."+it.Path)
 	defer span.End()
 	telemetry.SetAttr(span, "file.path", it.Path)
 
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return false, "", ctx.Err()
 	}
 
 	rule := ""
 	if a.args.SystemRule != nil {
-		rule = a.args.SystemRule.Resolve(strings.ToLower(it.Path))
+		rule = a.args.SystemRule.Resolve(it.Path)
 	}
 
 	planGuidance := a.maybeRunPlan(ctx, it, rule)
@@ -569,17 +815,33 @@ func (a *Agent) executeSubtask(ctx context.Context, it model.ScanItem) error {
 			telemetry.AnyToAttr("file.path", it.Path),
 			telemetry.AnyToAttr("tokens", tokenCount),
 			telemetry.AnyToAttr("max_tokens", maxAllowed))
-		return nil
+		return false, msg, nil
 	}
 
-	completed, err := a.runner.RunPerFile(ctx, messages, it.Path)
+	completed, stop, err := a.runner.RunMainTask(ctx, messages, it.Path)
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	if !completed {
-		return fmt.Errorf("main_task did not complete before stopping")
+		// Mirror the review path: an in-flight token-budget stop must surface
+		// on the run-level BudgetExceeded() / token_budget_reached warning,
+		// not only on the per-item failure record. Without this, --format json
+		// reports budget_exceeded: false after llmloop's StopTokenBudget fired
+		// and the stderr "budget_exceeded=..." line lies too.
+		if stop == llmloop.StopTokenBudget && a.budgetExceeded.CompareAndSwap(false, true) {
+			a.recordWarning("token_budget_reached", it.Path,
+				fmt.Sprintf("stopped mid-task: used %d tokens exceeds budget %d", a.runner.TotalTokensUsed(), a.args.MaxTokensBudget))
+		}
+		// Scan sessions opt out of the run manifest, so this one string is the
+		// whole diagnostic: it feeds both RecordReviewItemFailed and the
+		// scan_subtask_error warning, and under --format json the [ocr] progress
+		// lines that would say which exit fired are discarded. Name the trigger
+		// via the shared Reason() instead of a second hardcoded sentence, so
+		// scan and review never describe the same stop differently. The prefix
+		// stays for the resume records and warnings that already match on it.
+		return false, "main_task did not complete before stopping: " + stop.Reason(), nil
 	}
-	return nil
+	return true, "", nil
 }
 
 // maybeRunPlan invokes PLAN_TASK on the file and returns a human-readable
@@ -591,7 +853,7 @@ func (a *Agent) executeSubtask(ctx context.Context, it model.ScanItem) error {
 func (a *Agent) maybeRunPlan(ctx context.Context, it model.ScanItem, rule string) string {
 	const noPlan = "(no pre-scan plan; review the entire file as usual)"
 
-	if !a.planEnabled() {
+	if !a.planEnabledFor(it) {
 		return noPlan
 	}
 	pt := a.args.Template.PlanTask
@@ -609,12 +871,14 @@ func (a *Agent) maybeRunPlan(ctx context.Context, it model.ScanItem, rule string
 
 	fs := a.session.GetOrCreateFileSession(it.Path)
 	rec := fs.AppendTaskRecord(session.PlanTask, messages)
+	ctx = llm.ContextWithSessionKey(ctx,
+		llm.SessionTaskKey(a.session.SessionID, string(session.PlanTask), it.Path))
 	startTime := time.Now()
 
 	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
 		Model:     a.args.Model,
 		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+		MaxTokens: a.args.Template.CompletionTokenLimit(),
 	})
 	if err != nil {
 		rec.SetError(err, time.Since(startTime))
@@ -662,12 +926,14 @@ func (a *Agent) maybeRunProjectSummary(ctx context.Context, comments []model.Llm
 	const pathKey = "__scan_project_summary__"
 	fs := a.session.GetOrCreateFileSession(pathKey)
 	rec := fs.AppendTaskRecord(session.MemoryCompressionTask, messages) // reuse existing task type
+	ctx = llm.ContextWithSessionKey(ctx,
+		llm.SessionTaskKey(a.session.SessionID, string(session.MemoryCompressionTask), pathKey))
 	startTime := time.Now()
 
 	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
 		Model:     a.args.Model,
 		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+		MaxTokens: a.args.Template.CompletionTokenLimit(),
 	})
 	if err != nil {
 		rec.SetError(err, time.Since(startTime))
@@ -697,7 +963,13 @@ func buildSummaryCommentsList(comments []model.LlmComment) string {
 		sb.WriteString("`: ")
 		oneLine := strings.ReplaceAll(c.Content, "\n", " ")
 		if len(oneLine) > maxLine {
-			oneLine = oneLine[:maxLine] + "..."
+			// Back up to a rune start so a multi-byte character (CJK review
+			// comments are common) is not split into invalid UTF-8.
+			cut := maxLine
+			for cut > 0 && !utf8.RuneStart(oneLine[cut]) {
+				cut--
+			}
+			oneLine = oneLine[:cut] + "..."
 		}
 		sb.WriteString(oneLine)
 		sb.WriteString("\n")
@@ -709,10 +981,12 @@ func buildSummaryCommentsList(comments []model.LlmComment) string {
 // at least DedupMinComments comments, invokes the DEDUP_TASK LLM to merge
 // near-duplicate findings. On any failure (LLM error / malformed JSON /
 // invalid grouping) the original batch comments are kept unchanged — dedup
-// is a best-effort optimization, never a correctness gate.
-func (a *Agent) maybeRunDedup(ctx context.Context, batchIdx, batchStart int) {
+// is a best-effort optimization, never a correctness gate. The returned map
+// contains safe per-file checkpoints: canonical comments for same-file groups
+// and original comments for cross-file groups.
+func (a *Agent) maybeRunDedup(ctx context.Context, batchIdx, batchStart int) map[string][]model.LlmComment {
 	if !a.dedupEnabled() {
-		return
+		return nil
 	}
 	dt := a.args.Template.DedupTask
 	minN := a.args.Template.DedupMinComments
@@ -722,7 +996,7 @@ func (a *Agent) maybeRunDedup(ctx context.Context, batchIdx, batchStart int) {
 
 	batchComments := a.args.CommentCollector.Since(batchStart)
 	if len(batchComments) < minN {
-		return
+		return nil
 	}
 
 	payload := buildDedupCommentsJSON(batchComments)
@@ -737,32 +1011,35 @@ func (a *Agent) maybeRunDedup(ctx context.Context, batchIdx, batchStart int) {
 	pathKey := fmt.Sprintf("__scan_dedup_batch_%d__", batchIdx)
 	fs := a.session.GetOrCreateFileSession(pathKey)
 	rec := fs.AppendTaskRecord(session.MemoryCompressionTask, messages) // reuse existing task type; no scan-specific type to invent
+	ctx = llm.ContextWithSessionKey(ctx,
+		llm.SessionTaskKey(a.session.SessionID, string(session.MemoryCompressionTask), pathKey))
 	startTime := time.Now()
 
 	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
 		Model:     a.args.Model,
 		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+		MaxTokens: a.args.Template.CompletionTokenLimit(),
 	})
 	if err != nil {
 		rec.SetError(err, time.Since(startTime))
 		fmt.Fprintf(stdout.Writer(), "[ocr] scan dedup failed for batch #%d: %v (keeping originals)\n", batchIdx, err)
-		return
+		return nil
 	}
 	rec.SetResponse(resp, time.Since(startTime))
 	a.runner.RecordUsage(resp.Usage)
 
-	deduped, ok := applyDedupGroups(resp.Content(), batchComments)
+	deduped, dedupCheckpoints, ok := applyDedupGroupsWithCheckpoints(resp.Content(), batchComments)
 	if !ok {
 		fmt.Fprintf(stdout.Writer(), "[ocr] scan dedup batch #%d: malformed groups, keeping originals\n", batchIdx)
-		return
+		return nil
 	}
 	if len(deduped) == len(batchComments) {
 		// No-op result — don't bother rewriting the collector.
-		return
+		return nil
 	}
 	a.args.CommentCollector.ReplaceSince(batchStart, deduped)
 	fmt.Fprintf(stdout.Writer(), "[ocr] scan dedup batch #%d: %d → %d comments\n", batchIdx, len(batchComments), len(deduped))
+	return dedupCheckpoints
 }
 
 // buildDedupCommentsJSON renders the batch comments as a JSON list with
@@ -794,10 +1071,18 @@ func buildDedupCommentsJSON(comments []model.LlmComment) string {
 // when the groups don't cover every input id exactly once (safety: we
 // refuse to silently drop comments we can't account for).
 func applyDedupGroups(rawJSON string, originals []model.LlmComment) ([]model.LlmComment, bool) {
+	comments, _, ok := applyDedupGroupsWithCheckpoints(rawJSON, originals)
+	return comments, ok
+}
+
+func applyDedupGroupsWithCheckpoints(
+	rawJSON string,
+	originals []model.LlmComment,
+) ([]model.LlmComment, map[string][]model.LlmComment, bool) {
 	stripped := llmloop.StripMarkdownFences(rawJSON)
 	stripped = strings.TrimSpace(stripped)
 	if stripped == "" {
-		return nil, false
+		return nil, nil, false
 	}
 	var parsed struct {
 		Groups []struct {
@@ -806,7 +1091,7 @@ func applyDedupGroups(rawJSON string, originals []model.LlmComment) ([]model.Llm
 		} `json:"groups"`
 	}
 	if err := json.Unmarshal([]byte(stripped), &parsed); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	idToIdx := make(map[string]int, len(originals))
@@ -816,34 +1101,48 @@ func applyDedupGroups(rawJSON string, originals []model.LlmComment) ([]model.Llm
 
 	seen := make(map[string]bool, len(originals))
 	var out []model.LlmComment
+	checkpoints := make(map[string][]model.LlmComment)
 	for _, g := range parsed.Groups {
 		if len(g.Members) == 0 {
-			return nil, false
+			return nil, nil, false
 		}
 		canonicalIdx, ok := idToIdx[g.Members[0]]
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
+		memberPaths := make(map[string]bool)
+		memberIndices := make([]int, 0, len(g.Members))
 		for _, id := range g.Members {
-			if _, exists := idToIdx[id]; !exists {
-				return nil, false // unknown id
+			idx, exists := idToIdx[id]
+			if !exists {
+				return nil, nil, false // unknown id
 			}
 			if seen[id] {
-				return nil, false // duplicate assignment
+				return nil, nil, false // duplicate assignment
 			}
 			seen[id] = true
+			memberPaths[originals[idx].Path] = true
+			memberIndices = append(memberIndices, idx)
 		}
 		canonical := originals[canonicalIdx]
 		if len(g.Members) > 1 && g.MergedContent != "" {
 			canonical.Content = g.MergedContent
 		}
 		out = append(out, canonical)
+		if len(memberPaths) == 1 {
+			checkpoints[canonical.Path] = append(checkpoints[canonical.Path], canonical)
+			continue
+		}
+		for _, idx := range memberIndices {
+			original := originals[idx]
+			checkpoints[original.Path] = append(checkpoints[original.Path], original)
+		}
 	}
 
 	if len(seen) != len(originals) {
-		return nil, false // some id missing
+		return nil, nil, false // some id missing
 	}
-	return out, true
+	return out, checkpoints, true
 }
 
 // formatPlanGuidance parses the PLAN_TASK JSON output into a markdown

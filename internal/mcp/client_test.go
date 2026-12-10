@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package mcp
 
 import (
@@ -5,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -104,6 +108,28 @@ func TestNewRemoteClient_HeaderExpandsToEmpty(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Authorization") {
 		t.Errorf("error = %q, want mention of header name 'Authorization'", err.Error())
+	}
+}
+
+// TestNewRemoteClient_ConnectFailure exercises the success path of header
+// expansion (non-empty value) plus HTTP client / transport construction, then
+// the connect-failure return when the endpoint refuses the connection.
+func TestNewRemoteClient_ConnectFailure(t *testing.T) {
+	t.Setenv("OCR_TEST_TOKEN", "secret-value")
+
+	_, err := NewRemoteClient(
+		context.Background(),
+		"test-srv",
+		// Port 1 is reserved and refuses connections immediately.
+		"http://127.0.0.1:1/mcp",
+		map[string]string{"Authorization": "Bearer $OCR_TEST_TOKEN"},
+		"v0.0.1-test",
+	)
+	if err == nil {
+		t.Fatal("expected error when the endpoint refuses the connection, got nil")
+	}
+	if !strings.Contains(err.Error(), "connect to remote MCP server") {
+		t.Errorf("error = %q, want mention of 'connect to remote MCP server'", err.Error())
 	}
 }
 
@@ -350,4 +376,49 @@ func TestNewClient_Integration(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
+}
+
+// tools/list is paginated, so a server that pages its catalog returns one page
+// plus a nextCursor per call. Reading a single page must not truncate the
+// catalog: listAllTools has to follow the cursor to the last page.
+func TestListAllTools_FollowsPagination(t *testing.T) {
+	ctx := context.Background()
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := newPagedTestMCPServer(3).Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("connect server: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "open-code-review", Version: "v0.0.1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	// Pin the fixture: the server must actually paginate, otherwise this test
+	// would pass against a client that reads only the first page.
+	firstPage, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(firstPage.Tools) != 1 || firstPage.NextCursor == "" {
+		t.Fatalf("fixture does not paginate: %d tool(s) on the first page, nextCursor %q",
+			len(firstPage.Tools), firstPage.NextCursor)
+	}
+
+	tools, err := listAllTools(ctx, session)
+	if err != nil {
+		t.Fatalf("listAllTools: %v", err)
+	}
+	var names []string
+	for _, tool := range tools {
+		names = append(names, tool.Name)
+	}
+	want := []string{"paged_tool_1", "paged_tool_2", "paged_tool_3"}
+	if !slices.Equal(names, want) {
+		t.Errorf("listAllTools names = %v, want %v", names, want)
+	}
 }

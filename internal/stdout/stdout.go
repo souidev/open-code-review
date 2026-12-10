@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package stdout
 
 import (
@@ -11,7 +14,7 @@ var (
 	mu sync.RWMutex
 )
 
-// Writer returns the current stdout writer (real stdout or discard).
+// Writer returns the current progress writer, possibly styled, redirected or discarded.
 func Writer() io.Writer {
 	mu.RLock()
 	defer mu.RUnlock()
@@ -31,6 +34,30 @@ func Quiet() func() {
 	mu.Lock()
 	old := w
 	w = io.Discard
+	mu.Unlock()
+	return func() {
+		mu.Lock()
+		w = old
+		mu.Unlock()
+	}
+}
+
+// Swap replaces the stdout writer with replacement and returns a restore
+// function. It lets tests capture output written through Writer(), and lets
+// callers redirect progress output to another stream (e.g. os.Stderr) so a
+// structured document can own stdout alone.
+// Usage:
+//
+//	var buf bytes.Buffer
+//	defer stdout.Swap(&buf)()
+//
+// Like Quiet, Swap acquires the package mutex for memory safety, but concurrent
+// swaps from multiple goroutines produce non-deterministic restore ordering.
+// Keep swapping and restoring on a single goroutine.
+func Swap(replacement io.Writer) func() {
+	mu.Lock()
+	old := w
+	w = replacement
 	mu.Unlock()
 	return func() {
 		mu.Lock()

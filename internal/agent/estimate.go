@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package agent
 
 import (
@@ -18,7 +21,7 @@ import (
 // order-of-magnitude warning before a large review, not to be
 // billing-accurate. Real usage is always reported from the API response after
 // the run. The estimate also cannot account for agent tool-use inflation
-// (≈300× in the #409 report: 308 files → ≈90.4M tokens), so it is a floor.
+// because tool use can multiply the prompt substantially, so it is a floor.
 const (
 	// promptOverheadTokens approximates the fixed prompt scaffolding per LLM
 	// call (system prompt + template wrappers + tool definitions).
@@ -47,8 +50,8 @@ type Estimate struct {
 // but counts tokens of the diff text (d.Diff) rather than whole-file content,
 // since the diff path reviews patches, not full files. Returns 0 for deleted
 // files (they are skipped before dispatch and must not trip the gate). Used
-// both by the aggregate estimate (estimateDiffCost) and by the per-file budget
-// look-ahead in dispatchSubtasks.
+// both by the aggregate estimate (estimateDiffCost) and by the per-group budget
+// look-ahead in dispatchSubtasks, which sums this over a group's diffs.
 func estimateDiffFileTokens(d model.Diff) int64 {
 	if d.IsDeleted || d.Diff == "" {
 		return 0

@@ -1,11 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { Language, TranslationKeys } from './types';
 import { en } from './en';
 import { zh } from './zh';
 import { ja } from './ja';
+import { ko } from './ko';
 import { ru } from './ru';
+import { tr } from './tr';
+import { vi } from './vi';
+import { id } from './id';
+import { pt } from './pt';
 
-const translations: Record<Language, TranslationKeys> = { en, zh, ja, ru };
+const translations: Record<Language, TranslationKeys> = { en, zh, ja, ko, ru, tr, vi, id, pt };
 
 interface LanguageContextValue {
   language: Language;
@@ -17,7 +25,7 @@ const LanguageContext = createContext<LanguageContextValue | null>(null);
 
 const STORAGE_KEY = 'ocr-lang';
 
-const SUPPORTED_LANGUAGES: Language[] = ['en', 'zh', 'ja', 'ru'];
+const SUPPORTED_LANGUAGES: Language[] = ['en', 'zh', 'ja', 'ko', 'ru', 'tr', 'vi', 'id', 'pt'];
 
 function detectBrowserLanguage(): Language | null {
   try {

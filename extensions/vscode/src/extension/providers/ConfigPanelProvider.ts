@@ -1,8 +1,11 @@
-import { resolveLocale, t, toHtmlLang } from '../../shared/i18n';
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
+import { resolveLocale, t, toHtmlLang } from '@shared/i18n';
 import * as vscode from 'vscode';
-import { ConfigPanelFocus, isConfigReady } from '../../shared/configUtils';
-import { ConfigPanelHostToWebview, WebviewToHost } from '../../shared/messages';
-import { OcrConfig } from '../../shared/types';
+import { ConfigPanelFocus, isConfigReady } from '@shared/configUtils';
+import { ConfigPanelHostToWebview, WebviewToHost } from '@shared/messages';
+import { OcrConfig } from '@shared/types';
 import { CliService } from '../services/CliService';
 import { ConfigService } from '../services/ConfigService';
 

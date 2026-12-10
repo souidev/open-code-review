@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package session
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/alibaba/open-code-review/internal/model"
@@ -20,7 +24,7 @@ func TestSessionFilePath_EmptyID(t *testing.T) {
 
 func TestSessionFilePath_ValidID(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 
 	path, err := SessionFilePath("/some/repo", "abc-123")
 	if err != nil {
@@ -28,7 +32,7 @@ func TestSessionFilePath_ValidID(t *testing.T) {
 	}
 
 	expectedSuffix := filepath.Join("test-sessions", encodeRepoPath("/some/repo"), "abc-123.jsonl")
-	if !contains(path, expectedSuffix) {
+	if !strings.Contains(path, expectedSuffix) {
 		t.Errorf("path %q does not contain expected suffix %q", path, expectedSuffix)
 	}
 }
@@ -109,6 +113,26 @@ func TestItem_ReturnsCopy(t *testing.T) {
 	}
 }
 
+// --- ResumeState.ReusableItem ---
+
+// The manifest settles coverage per item, and only completed and reused are
+// settled as results worth carrying forward. A failed item is settled too — as
+// work that must happen again — so the checkpoint index agreeing is not enough.
+func TestReusableItem_ManifestFailureIsNotReusable(t *testing.T) {
+	s := &ResumeState{
+		Items: map[string]ResumeItem{"fp-failed": {FilePath: "a.go", Fingerprint: "fp-failed"}},
+		Manifest: &RunManifest{
+			Coverage: Coverage{
+				Selected: []CoverageItem{{ItemID: "fp-failed", Fingerprint: "fp-failed"}},
+				Failed:   []CoverageItem{{ItemID: "fp-failed", Fingerprint: "fp-failed"}},
+			},
+		},
+	}
+	if _, ok := s.ReusableItem("fp-failed"); ok {
+		t.Error("an item the parent manifest settled as failed must be reviewed again")
+	}
+}
+
 // --- ValidateOptions ---
 
 func TestValidateOptions_NilState(t *testing.T) {
@@ -119,11 +143,19 @@ func TestValidateOptions_NilState(t *testing.T) {
 	}
 }
 
-func TestValidateOptions_RejectsWorkspaceMode(t *testing.T) {
+func TestValidateOptions_WorkspaceMatches(t *testing.T) {
+	s := &ResumeState{ReviewMode: ReviewModeWorkspace}
+	err := s.ValidateOptions(SessionOptions{ReviewMode: ReviewModeWorkspace})
+	if err != nil {
+		t.Errorf("expected nil error, got: %v", err)
+	}
+}
+
+func TestValidateOptions_RejectsWorkspaceMismatch(t *testing.T) {
 	s := &ResumeState{ReviewMode: ReviewModeRange}
 	err := s.ValidateOptions(SessionOptions{ReviewMode: ReviewModeWorkspace})
 	if err == nil {
-		t.Fatal("expected error for workspace mode")
+		t.Fatal("expected error for workspace/range mode mismatch")
 	}
 }
 
@@ -167,7 +199,11 @@ func TestValidateOptions_RangeMatches(t *testing.T) {
 	}
 }
 
-func TestValidateOptions_RangeMismatch(t *testing.T) {
+// Ref text is no longer evidence about the input: two spellings can name the
+// same commit and one spelling can name two different commits over time.
+// ValidateResume compares the resolved input identity instead, so ValidateOptions
+// must not reject on the typed refs alone.
+func TestValidateOptions_IgnoresRangeText(t *testing.T) {
 	s := &ResumeState{
 		ReviewMode: ReviewModeRange,
 		DiffFrom:   "main",
@@ -178,8 +214,8 @@ func TestValidateOptions_RangeMismatch(t *testing.T) {
 		DiffFrom:   "main",
 		DiffTo:     "feature-b",
 	})
-	if err == nil {
-		t.Fatal("expected error for range mismatch")
+	if err != nil {
+		t.Errorf("ref text must not decide admission, got: %v", err)
 	}
 }
 
@@ -197,7 +233,7 @@ func TestValidateOptions_CommitMatches(t *testing.T) {
 	}
 }
 
-func TestValidateOptions_CommitMismatch(t *testing.T) {
+func TestValidateOptions_IgnoresCommitText(t *testing.T) {
 	s := &ResumeState{
 		ReviewMode: ReviewModeCommit,
 		DiffCommit: "abc123",
@@ -206,8 +242,8 @@ func TestValidateOptions_CommitMismatch(t *testing.T) {
 		ReviewMode: ReviewModeCommit,
 		DiffCommit: "def456",
 	})
-	if err == nil {
-		t.Fatal("expected error for commit mismatch")
+	if err != nil {
+		t.Errorf("ref text must not decide admission, got: %v", err)
 	}
 }
 
@@ -233,9 +269,7 @@ func TestApplyResumeLine_SessionStart(t *testing.T) {
 		DiffFrom:   "main",
 		DiffTo:     "feature",
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	if s.SessionID != "sess-1" {
 		t.Errorf("SessionID = %q", s.SessionID)
 	}
@@ -257,9 +291,7 @@ func TestApplyResumeLine_ReviewItemDone(t *testing.T) {
 		Fingerprint: "fp-handler",
 		Comments:    []model.LlmComment{{Content: "potential nil deref"}},
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	if s.CompletedCount() != 1 {
 		t.Fatalf("CompletedCount = %d, want 1", s.CompletedCount())
 	}
@@ -279,9 +311,7 @@ func TestApplyResumeLine_ReviewItemDone_FallbackToNewPath(t *testing.T) {
 		NewPath:     "renamed.go",
 		Fingerprint: "fp-renamed",
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	item, ok := s.Item("fp-renamed")
 	if !ok {
 		t.Fatal("missing fp-renamed")
@@ -297,9 +327,7 @@ func TestApplyResumeLine_ReviewItemDone_EmptyFingerprint(t *testing.T) {
 		Type:     "review_item_done",
 		FilePath: "skip.go",
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	if s.CompletedCount() != 0 {
 		t.Error("items with empty fingerprint should be skipped")
 	}
@@ -312,9 +340,7 @@ func TestApplyResumeLine_ReviewItemReused(t *testing.T) {
 		FilePath:    "reused.go",
 		Fingerprint: "fp-reused",
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	if _, ok := s.Item("fp-reused"); !ok {
 		t.Error("review_item_reused should be tracked in Items")
 	}
@@ -328,9 +354,7 @@ func TestApplyResumeLine_ReviewItemFailed(t *testing.T) {
 		Type:        "review_item_failed",
 		Fingerprint: "fp-fail",
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	if _, ok := s.Item("fp-fail"); ok {
 		t.Error("failed item should be removed from Items")
 	}
@@ -343,9 +367,7 @@ func TestApplyResumeLine_ReviewItemFailed_EmptyFingerprint(t *testing.T) {
 	line := mustJSON(t, resumeRecord{
 		Type: "review_item_failed",
 	})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	s.applyResumeLine(line)
 	// Should not affect existing items when fingerprint is empty.
 	if s.CompletedCount() != 1 {
 		t.Error("empty fingerprint failure should not affect existing items")
@@ -355,9 +377,7 @@ func TestApplyResumeLine_ReviewItemFailed_EmptyFingerprint(t *testing.T) {
 func TestApplyResumeLine_UnknownType(t *testing.T) {
 	s := &ResumeState{Items: make(map[string]ResumeItem)}
 	line := mustJSON(t, resumeRecord{Type: "session_end"})
-	if err := s.applyResumeLine(line); err != nil {
-		t.Fatalf("unknown record types should be silently ignored, got: %v", err)
-	}
+	s.applyResumeLine(line)
 	if s.CompletedCount() != 0 {
 		t.Error("unknown type should not add items")
 	}
@@ -365,9 +385,11 @@ func TestApplyResumeLine_UnknownType(t *testing.T) {
 
 func TestApplyResumeLine_InvalidJSON(t *testing.T) {
 	s := &ResumeState{Items: make(map[string]ResumeItem)}
-	err := s.applyResumeLine([]byte(`{invalid json}`))
-	if err == nil {
-		t.Fatal("expected error for invalid JSON")
+	if err := s.applyResumeLine([]byte(`{invalid json}`)); err == nil {
+		t.Fatal("an unreadable line must be reported; the caller decides whether it is fatal")
+	}
+	if s.CompletedCount() != 0 {
+		t.Error("an unreadable line must not add items")
 	}
 }
 
@@ -459,7 +481,7 @@ func TestCopyLlmComments_DeepCopy(t *testing.T) {
 
 func TestLoadResumeState_NonexistentFile(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 
 	_, err := LoadResumeState("/some/repo", "nonexistent-session")
 	if err == nil {
@@ -469,7 +491,7 @@ func TestLoadResumeState_NonexistentFile(t *testing.T) {
 
 func TestLoadResumeState_EmptyFile(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 
 	repoDir := "/test/repo"
 	sessionID := "empty-session"
@@ -495,7 +517,7 @@ func TestLoadResumeState_EmptyFile(t *testing.T) {
 
 func TestLoadResumeState_MultipleRecords(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 
 	repoDir := "/test/multi"
 	sessionID := "multi-session"
@@ -566,12 +588,16 @@ func TestLoadResumeState_MultipleRecords(t *testing.T) {
 	}
 }
 
-func TestLoadResumeState_InvalidJSON(t *testing.T) {
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+// TestLoadReviewResumeState_CorruptLineDoesNotAbortLoad pins the cost of one
+// unreadable line in a review session: the file it described is reviewed again,
+// and nothing else is affected. Failing the load instead would let a single
+// truncated write cost every other file its checkpoint — the opposite of what a
+// checkpoint is for.
+func TestLoadReviewResumeState_CorruptLineDoesNotAbortLoad(t *testing.T) {
+	setTestHome(t, t.TempDir())
 
-	repoDir := "/test/invalid"
-	sessionID := "bad-json"
+	repoDir := "/test/corrupt"
+	sessionID := "corrupt-session"
 	path, err := SessionFilePath(repoDir, sessionID)
 	if err != nil {
 		t.Fatal(err)
@@ -579,19 +605,98 @@ func TestLoadResumeState_InvalidJSON(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("{bad json}\n"), 0600); err != nil {
+	lines := [][]byte{
+		mustJSON(t, resumeRecord{Type: "session_start", SessionID: sessionID, ReviewMode: ReviewModeRange}),
+		mustJSON(t, resumeRecord{Type: "review_item_done", FilePath: "good.go", Fingerprint: "fp-good"}),
+		[]byte(`{"type":"review_item_done","fingerprint":`),
+		mustJSON(t, resumeRecord{Type: "review_item_done", FilePath: "later.go", Fingerprint: "fp-later"}),
+		mustJSON(t, resumeRecord{Type: "session_end", RunManifest: &RunManifest{
+			Coverage: Coverage{Completed: []CoverageItem{
+				{ItemID: "fp-good", Fingerprint: "fp-good"},
+				{ItemID: "fp-later", Fingerprint: "fp-later"},
+			}},
+		}}),
+	}
+	var buf []byte
+	for _, line := range lines {
+		buf = append(append(buf, line...), '\n')
+	}
+	if err := os.WriteFile(path, buf, 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = LoadResumeState(repoDir, sessionID)
-	if err == nil {
-		t.Fatal("expected error for invalid JSON content")
+	state, err := LoadReviewResumeState(repoDir, sessionID)
+	if err != nil {
+		t.Fatalf("one bad line must not fail a review load: %v", err)
+	}
+	// Records on both sides of the bad line survive — replay does not stop at it.
+	for _, fp := range []string{"fp-good", "fp-later"} {
+		if _, ok := state.ReusableItem(fp); !ok {
+			t.Errorf("%s should still be reusable", fp)
+		}
+	}
+}
+
+// TestLoadResumeState_CorruptLineIsFatal pins the strict entry point, which scan
+// resume uses. Scan has no manifest to arbitrate coverage, so an unreadable line
+// cannot be told apart from a checkpoint that was never written: reporting the
+// damage is the only honest answer, and silently reusing — or silently discarding
+// — every other checkpoint is not.
+func TestLoadResumeState_CorruptLineIsFatal(t *testing.T) {
+	setTestHome(t, t.TempDir())
+
+	repoDir := "/test/corrupt-strict"
+	sessionID := "strict-session"
+	path, err := SessionFilePath(repoDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	buf := append(mustJSON(t, resumeRecord{Type: "review_item_done", FilePath: "good.go", Fingerprint: "fp-good"}), '\n')
+	buf = append(buf, []byte("{bad json}\n")...)
+	if err := os.WriteFile(path, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadResumeState(repoDir, sessionID); err == nil {
+		t.Fatal("the strict loader must report an unreadable line rather than drop it")
+	}
+}
+
+// TestLoadResumeState_IntactSessionStillReusable guards the scan path against the
+// regression this split exists to prevent: an undamaged session must keep every
+// checkpoint it recorded, with no manifest involved.
+func TestLoadResumeState_IntactSessionStillReusable(t *testing.T) {
+	setTestHome(t, t.TempDir())
+
+	repoDir := "/test/intact-scan"
+	sessionID := "intact-session"
+	path, err := SessionFilePath(repoDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	buf := append(mustJSON(t, resumeRecord{Type: "review_item_done", FilePath: "good.go", Fingerprint: "fp-good"}), '\n')
+	if err := os.WriteFile(path, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := LoadResumeState(repoDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := state.Item("fp-good"); !ok {
+		t.Error("an intact checkpoint must stay reusable without a manifest")
 	}
 }
 
 func TestLoadResumeState_FailThenRedone(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 
 	repoDir := "/test/redo"
 	sessionID := "redo-session"
@@ -634,6 +739,113 @@ func TestLoadResumeState_FailThenRedone(t *testing.T) {
 	}
 }
 
+func TestLoadResumeState_TruncatedFinalRecord_Ignored(t *testing.T) {
+	setTestHome(t, t.TempDir())
+
+	repoDir := "/test/torn-write"
+	sessionID := "torn-session"
+	path, err := SessionFilePath(repoDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two complete records followed by a truncated llm_response with no trailing newline.
+	buf := append(mustJSON(t, resumeRecord{
+		Type:       "session_start",
+		SessionID:  sessionID,
+		ReviewMode: ReviewModeCommit,
+		DiffCommit: "abc123",
+	}), '\n')
+	buf = append(buf, append(mustJSON(t, resumeRecord{
+		Type:        "review_item_done",
+		FilePath:    "main.go",
+		Fingerprint: "fp-main",
+	}), '\n')...)
+	buf = append(buf, []byte(`{"type":"llm_response","sessionId":"torn-session","filePath":"main.go"`)...)
+
+	if err := os.WriteFile(path, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := LoadResumeState(repoDir, sessionID)
+	if err != nil {
+		t.Fatalf("torn final record must not fail the load: %v", err)
+	}
+	if _, ok := state.Item("fp-main"); !ok {
+		t.Error("completed checkpoint before the torn record must be recovered")
+	}
+	if state.CompletedCount() != 1 {
+		t.Errorf("CompletedCount = %d, want 1", state.CompletedCount())
+	}
+}
+
+func TestLoadResumeState_TruncatedOnlyRecord_Ignored(t *testing.T) {
+	setTestHome(t, t.TempDir())
+
+	repoDir := t.TempDir()
+	sessionID := "truncated-only"
+
+	sessionPath, err := SessionFilePath(repoDir, sessionID)
+	if err != nil {
+		t.Fatalf("SessionFilePath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(sessionPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	if err := os.WriteFile(
+		sessionPath,
+		[]byte(`{"type":"review_item_done","fingerprint":"truncated"`),
+		0o600,
+	); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	state, err := LoadResumeState(repoDir, sessionID)
+	if err != nil {
+		t.Fatalf("LoadResumeState: %v", err)
+	}
+	if state.SessionID != sessionID {
+		t.Fatalf("SessionID = %q, want %q", state.SessionID, sessionID)
+	}
+	if len(state.Items) != 0 {
+		t.Fatalf("Items = %d, want empty state", len(state.Items))
+	}
+}
+
+func TestLoadResumeState_MalformedTerminatedFinalRecord_Fails(t *testing.T) {
+	setTestHome(t, t.TempDir())
+
+	repoDir := "/test/malformed-terminated"
+	sessionID := "malformed-session"
+	path, err := SessionFilePath(repoDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// A malformed newline-terminated record must still fail strict resume loading.
+	buf := append(mustJSON(t, resumeRecord{
+		Type:        "review_item_done",
+		FilePath:    "main.go",
+		Fingerprint: "fp-main",
+	}), '\n')
+	buf = append(buf, []byte("{bad json}\n")...)
+
+	if err := os.WriteFile(path, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadResumeState(repoDir, sessionID); err == nil {
+		t.Fatal("a malformed newline-terminated record must still be fatal")
+	}
+}
+
 // --- helpers ---
 
 func mustJSON(t *testing.T, v any) []byte {
@@ -645,15 +857,74 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsSubstring(s, substr))
-}
-
-func containsSubstring(s, sub string) bool {
-	for i := 0; i <= len(s)-len(sub); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
+func TestApplySessionStart_SetsScanPathScope(t *testing.T) {
+	paths := []string{"./internal/scan/", "cmd/opencodereview", "internal/scan"}
+	s := &ResumeState{Items: make(map[string]ResumeItem)}
+	s.applySessionStart(resumeRecord{
+		SessionID:  "s1",
+		ReviewMode: ReviewModeFullScan,
+		ScanPaths:  &paths,
+	})
+	want := []string{"cmd/opencodereview", "internal/scan"}
+	if !s.HasScanPathScope {
+		t.Fatal("HasScanPathScope = false, want true")
+	}
+	if len(s.ScanPaths) != len(want) {
+		t.Fatalf("ScanPaths = %v, want %v", s.ScanPaths, want)
+	}
+	for i := range want {
+		if s.ScanPaths[i] != want[i] {
+			t.Fatalf("ScanPaths = %v, want %v", s.ScanPaths, want)
 		}
 	}
-	return false
+}
+
+func TestValidateScanOptions_AllowsLegacySessionWithoutPathScope(t *testing.T) {
+	s := &ResumeState{SessionID: "s1", ReviewMode: ReviewModeFullScan}
+	if err := s.ValidateScanOptions([]string{"internal/scan"}); err != nil {
+		t.Fatalf("ValidateScanOptions: %v", err)
+	}
+}
+
+func TestValidateScanOptions_ScanPathScopeMatchesNormalized(t *testing.T) {
+	s := &ResumeState{
+		SessionID:        "s1",
+		ReviewMode:       ReviewModeFullScan,
+		ScanPaths:        []string{"cmd/opencodereview", "internal/scan"},
+		HasScanPathScope: true,
+	}
+	if err := s.ValidateScanOptions([]string{"./internal/scan/", "cmd/opencodereview"}); err != nil {
+		t.Fatalf("ValidateScanOptions: %v", err)
+	}
+}
+
+func TestValidateScanOptions_RejectsScanPathScopeMismatch(t *testing.T) {
+	s := &ResumeState{
+		SessionID:        "s1",
+		ReviewMode:       ReviewModeFullScan,
+		ScanPaths:        []string{"internal/agent"},
+		HasScanPathScope: true,
+	}
+	err := s.ValidateScanOptions(nil)
+	if err == nil {
+		t.Fatal("expected mismatch when prior scoped scan is resumed as whole repo")
+	}
+	if !strings.Contains(err.Error(), "scan path scope") {
+		t.Fatalf("error = %q, want scan path scope mismatch", err.Error())
+	}
+}
+
+func TestValidateScanOptions_RejectsWholeRepoScopeMismatch(t *testing.T) {
+	s := &ResumeState{
+		SessionID:        "s1",
+		ReviewMode:       ReviewModeFullScan,
+		HasScanPathScope: true,
+	}
+	err := s.ValidateScanOptions([]string{"internal/agent"})
+	if err == nil {
+		t.Fatal("expected mismatch when prior whole-repo scan is resumed with --path")
+	}
+	if !strings.Contains(err.Error(), "<whole repo>") {
+		t.Fatalf("error = %q, want whole-repo scope in message", err.Error())
+	}
 }

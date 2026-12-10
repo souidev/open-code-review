@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package viewer
 
 import (
@@ -69,7 +72,7 @@ func buildAllowedHosts(bindHost string, envVal string) map[string]struct{} {
 		}
 		allowed[bh] = struct{}{}
 	}
-	for _, h := range strings.Split(envVal, ",") {
+	for h := range strings.SplitSeq(envVal, ",") {
 		h = strings.ToLower(strings.TrimSpace(h))
 		if h != "" {
 			allowed[h] = struct{}{}

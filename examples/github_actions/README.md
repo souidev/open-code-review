@@ -4,12 +4,19 @@ This directory provides a ready-to-use GitHub Actions workflow demo that integra
 
 ## Quick Start: `ocr-review.yml`
 
-The simplest adoption path: this demo delegates every step — checkout, OCR install, review, comment posting, artifact upload — to the official reusable composite action at [`action.yml`](../../action.yml) via a single `uses: alibaba/open-code-review@main` step. It covers both automatic PR review (`pull_request_target: opened/synchronize/reopened`) and on-demand re-review via comments (`/open-code-review` or `@open-code-review`). No inline scripts to maintain — `@main` always runs the latest action; pin to a version tag or commit SHA when reproducibility matters.
+The simplest adoption path: this demo delegates every step — checkout, OCR install, review, comment posting, artifact upload — to the official reusable composite action at [`action.yml`](../../action.yml) via a single `uses: alibaba/open-code-review@main` step. It covers both automatic PR review (`pull_request_target: opened/synchronize/reopened`) and on-demand re-review via comments (`/open-code-review` or `@open-code-review`). No inline scripts to maintain — `@main` always runs the latest action; see [Reproducible pinning](#reproducible-pinning) when you need runs to be repeatable.
 
 ```bash
 mkdir -p .github/workflows
 cp ocr-review.yml .github/workflows/ocr-review.yml
 ```
+
+Starting [December 2, 2026](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/), GitHub will block `pull_request_target` by default in public repositories it hosts unless an applicable Actions event policy explicitly allows it. If you need OCR to keep running automatically when a PR is opened, updated, or reopened, go to **Settings → Actions → Policies** in your repository and [create or update a policy for the workflow](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution#creating-a-workflow-execution-policy).
+
+- For a new policy, click **Add target** under **Target workflows** and specify `.github/workflows/ocr-review.yml`.
+- Under **Restrict events**, allow `pull_request_target` for automatic reviews and `issue_comment` for comment-triggered re-reviews.
+- Set **Enforcement status** to **Active** and save the policy.
+- Note: Before updating an existing policy, check that it applies only to `.github/workflows/ocr-review.yml`.
 
 The core of the demo is a single action step:
 
@@ -20,17 +27,36 @@ The core of the demo is a single action step:
     llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
     llm_model: ${{ vars.OCR_LLM_MODEL }}
     llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
+    language: Japanese
 ```
 
+The `language` input is optional and defaults to `English`. The Action writes it to the OCR config file, so use this input rather than a job-level `OCR_LANGUAGE` variable.
+
 See [`action.yml`](../../action.yml) for the full list of inputs, outputs, security guidance, and the four comment-posting modes (sticky summary + incremental).
+
+## Reproducible pinning
+
+The Action is an orchestrator: it installs the OCR CLI from npm at run time (`ocr_version`, default `latest`). Pinning only the Action reference therefore does **not** freeze review behavior — a new CLI release still changes what runs. For a fully reproducible setup, pin both:
+
+```yaml
+- uses: alibaba/open-code-review@<full-commit-sha> # vX.Y.Z
+  with:
+    ocr_version: 'X.Y.Z'
+    llm_url: ${{ secrets.OCR_LLM_URL }}
+    llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+    llm_model: ${{ vars.OCR_LLM_MODEL }}
+    llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
+```
+
+Take the commit SHA from the [releases page](https://github.com/alibaba/open-code-review/releases) and keep the `# vX.Y.Z` comment next to it so update tooling (Dependabot, Renovate) can track it. Every action referenced *inside* [`action.yml`](../../action.yml) is itself pinned to a full commit SHA (enforced by `scripts/verify-action-pins.sh` in CI), so the outer SHA transitively freezes the whole workflow — only the two coordinates above are yours to choose.
 
 ## Running on a self-hosted runner
 
 The demo above runs on GitHub-hosted runners (`runs-on: ubuntu-latest`) and pulls the action from `alibaba/open-code-review@main`. If you prefer to run OCR on your own self-hosted runner — to reach private network resources, keep LLM traffic on-prem, or avoid runner-minute costs — the OCR project itself does exactly this in its own CI.
 
-See [`.github/workflows/ocr-review.yml`](../../.github/workflows/ocr-review.yml) for that workflow. It runs on `runs-on: self-hosted` inside a `node:24` container. One important caveat: it invokes the action with `uses: ./` only because `action.yml` lives in that same repository — that is an internal shortcut and will not resolve in your repo. As an external user, keep `uses: alibaba/open-code-review@main` (the runner fetches the action automatically); only the runner environment needs to change. What is worth borrowing from it:
+See [`.github/workflows/ocr-review.yml`](../../.github/workflows/ocr-review.yml) for that workflow. It runs on `runs-on: self-hosted` inside a `node:24.22.1` container. One important caveat: it invokes the action with `uses: ./` only because `action.yml` lives in that same repository — that is an internal shortcut and will not resolve in your repo. As an external user, keep `uses: alibaba/open-code-review@main` (the runner fetches the action automatically); only the runner environment needs to change. What is worth borrowing from it:
 
-- `runs-on: self-hosted`, optionally with a `container:` image such as `node:24` (the action needs Node.js; git is installed automatically if missing).
+- `runs-on: self-hosted`, optionally with a `container:` image such as `node:24.22.1` (the action needs Node.js; git is installed automatically if missing).
 - Marking the workspace as a trusted git `safe.directory` when running inside a container (e.g. `git config --global --replace-all safe.directory '*'`) to avoid "dubious ownership" errors. Use `--replace-all` (not `--add`) so repeated runs across multiple self-hosted actions replace rather than accumulate entries in the global git config.
 - Pinning action inputs explicitly (`sticky_summary`, `incremental`, `upload_artifacts`, `llm_extra_body`, etc.).
 
@@ -44,7 +70,7 @@ PR Created/Updated → GitHub Actions Triggered → OCR Reviews Diff → Comment
 Comment with trigger keyword ↗
 ```
 
-1. When a PR is opened, the workflow triggers (uses `pull_request_target` for fork secret access).
+1. When a PR is opened, updated, or reopened, the workflow runs using [`pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target) so it can access secrets for PRs from forks.
 2. Alternatively, when a comment containing `/open-code-review` or `@open-code-review` is posted on a PR, the workflow triggers.
 3. The reusable action installs OCR, fetches the PR head blobs, computes `git merge-base`, and runs `ocr review --from <merge-base> --to <head> --format json`.
 4. It parses the JSON output and posts inline review comments on the PR via the Pull Request Review API, plus a summary comment (an issue comment on the PR).
@@ -69,7 +95,7 @@ Go to your repository's **Settings → Secrets and variables → Actions**.
 | `OCR_LLM_MODEL` | Yes | Model name |
 | `OCR_LLM_USE_ANTHROPIC` | Yes | `true` for Anthropic Claude, `false` for OpenAI-compatible |
 
-> **Note:** `GITHUB_TOKEN` is automatically provided by GitHub Actions with the required `pull-requests: write` permission. The action also sets `llm.extra_body` to disable thinking mode for compatibility with various LLM providers.
+> **Note:** `GITHUB_TOKEN` is automatically provided by GitHub Actions with the required `pull-requests: write` permission. By default the action sets `llm.extra_body` to `{"thinking": {"type": "disabled"}}`, disabling thinking mode for compatibility with various LLM providers; override it with the `llm_extra_body` input when your model needs different behavior, or use `llm_reasoning_effort` to steer reasoning depth on OpenAI-compatible protocols.
 
 ## Customization
 
@@ -86,6 +112,50 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
 ```
+
+### Review from a trigger that carries no pull request
+
+The action needs a PR number to fetch the head and to post to. It resolves one in this order:
+
+| Source | When it applies |
+|--------|-----------------|
+| `pr_number` input | Whenever you set it. Overrides everything below. |
+| `github.event.pull_request.number`, then `github.event.issue.number` | `pull_request`, `pull_request_target`, `issue_comment`. |
+| `github.event.workflow_run.pull_requests[0].number` | `workflow_run`, when GitHub populated the array. |
+
+When none of them resolves, the action stops before installing OCR or spending any LLM quota, instead of reviewing and then failing to post.
+
+`workflow_run` is the trigger for "review the head CI already passed", and its payload names the PR only through that array — which GitHub fills in only for head branches that live in this repository, and which can list more than one PR when several share a head. Pass `pr_number` explicitly whenever you need a specific one:
+
+```yaml
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: alibaba/open-code-review@main
+        with:
+          llm_url: ${{ secrets.OCR_LLM_URL }}
+          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          llm_model: ${{ vars.OCR_LLM_MODEL }}
+          llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
+          pr_number: ${{ github.event.workflow_run.pull_requests[0].number }}
+          base_ref: ${{ github.event.workflow_run.pull_requests[0].base.ref }}
+          head_sha: ${{ github.event.workflow_run.head_sha }}
+```
+
+`pr_number` is the third member of the `base_ref` / `head_sha` set: each one lets the caller supply what its event cannot.
+
+> `workflow_run` runs the default branch's copy of the workflow with a write-scoped token, so gate the job on the upstream conclusion and leave the checkout to the action: it checks out the trusted base and fetches only the head's blobs, exactly as it does under `pull_request_target`.
 
 ### Customize comment trigger keywords
 
@@ -123,10 +193,72 @@ The same predicate is mirrored in the workflow's `concurrency.group`: matching e
 
 ### Use a specific OCR version
 
+The action requires `ocr_version` 1.9.6 or newer because its secure token configuration uses
+`llm.auth_token_cmd`. The action fails early with a version-specific error when an older or
+unverifiable CLI is installed.
+
 ```yaml
 - uses: alibaba/open-code-review@main
   with:
-    ocr_version: 1.0.0
+    ocr_version: 1.9.10
+```
+
+### Configure review and LLM timeouts
+
+The task and request timeouts are independent:
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `review_task_timeout` | `'15'` | Per-file/concurrent-task timeout in minutes passed to `ocr review --timeout`; it is not a whole-review wall-clock cap. |
+| `llm_timeout` | `'300'` | LLM HTTP request timeout in seconds, applied independently to each model request. |
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    review_task_timeout: '30'
+    llm_timeout: '900'
+```
+
+### Control review effort and token budget
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `effort` | `''` | Review effort preset passed to `ocr review --effort`: `low`, `medium`, or `high` (case-insensitive). Higher effort runs more review rounds. Empty keeps the CLI default (the configured value, or medium). |
+| `max_tokens_budget` | `''` | Total token cap (input+output) passed to `ocr review --max-tokens-budget`. Empty or `'0'` means unlimited. Checked before every LLM round: a group already over the cap gets one final round to submit findings, no further groups are dispatched, over-budget and skipped files are reported as failed(budget), a budget-only partial review exits 0, and a fully failed review exits non-zero. The action publishes available results before propagating the review exit code. |
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    effort: high
+    max_tokens_budget: '10000000'
+```
+
+### Set reasoning effort
+
+For models with steerable reasoning depth (e.g. GLM-5.x, OpenAI reasoning models), the `llm_reasoning_effort` input is merged into the request body as `reasoning_effort` via the action's existing `llm.extra_body` plumbing — no CLI support beyond the published versions is needed. OpenAI-compatible protocols only: the Anthropic API rejects unknown body fields, so the action fails fast when the input is set there — steer Anthropic thinking through an explicit `llm_extra_body` key instead. An explicit `reasoning_effort` key inside `llm_extra_body` wins over this input.
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `llm_reasoning_effort` | `''` | One of `minimal`, `low`, `medium`, `high`, `max` (case-insensitive). Empty sends nothing. |
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    llm_reasoning_effort: low
+```
+
+### Stream live review progress
+
+By default the review runs with the machine-oriented `agent` audience and stays silent in the workflow log until it finishes; stderr is captured to a log file and uploaded as an artifact. Set `stream_progress: 'true'` to switch to the human audience and tee stderr into the workflow log, so `[ocr]` progress lines stream live while the review runs — stderr is still captured to the file for artifacts and comment posting.
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `stream_progress` | `'false'` | Stream live `[ocr]` review progress to the workflow log (human audience on stderr) instead of staying silent until the run finishes. One of `'true'` / `'false'`. |
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    stream_progress: 'true'
 ```
 
 ### Add custom review rules
@@ -147,7 +279,8 @@ The action posts a summary issue comment plus inline review comments. Two inputs
 |-------|---------|-------------|
 | `sticky_summary` | `'true'` | Update an existing summary comment in place instead of posting a new one each run. |
 | `incremental` | `'false'` | Only append inline comments whose `(path, line range)` does not overlap an existing bot review comment. History is never deleted (non-destructive). |
-| `incremental_overlap_threshold` | `'0.6'` | IoU threshold `incremental` uses to decide whether a multi-line comment overlaps an existing one. Two single-line comments match on the same line; single- vs multi-line never match. Ignored unless `incremental` is `'true'`. |
+| `incremental_overlap_threshold` | `'0.6'` | IoU threshold `incremental` uses to decide whether a multi-line comment overlaps an existing one. Two single-line comments match on the same line; single- vs multi-line never match. Read only when `incremental` is enabled — `resolve_outdated` treats any shared line as an overlap, with no threshold, because a missed overlap there closes a thread whose finding is still live. |
+| `resolve_outdated` | `'false'` | Resolve the action's own outdated inline threads. `'false'` does nothing; `'report'` logs what it would resolve; `'true'` resolves them. See below. |
 
 ```yaml
 - uses: alibaba/open-code-review@main
@@ -158,6 +291,129 @@ The action posts a summary issue comment plus inline review comments. Two inputs
 ```
 
 > `sticky_summary` and `incremental` must be quoted strings (`'true'`/`'false'`); the action compares them as strings, so an unquoted YAML boolean will not match.
+
+### Review only what changed since the last run (checkpoints)
+
+`incremental` filters the comments a run produces; it still reviews the whole `merge-base..head` diff every time. On a long-lived PR that means re-reading the same 40 commits on every push. `checkpoint_range` fixes the other half: a run that reviewed everything it selected records the head it covered in a hidden marker inside its sticky summary comment, and the next run reviews `<that head>..<new head>` instead.
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `checkpoint_range` | `'false'` | Review only the range since the last recorded checkpoint. Requires `sticky_summary: 'true'` (the checkpoint lives in that comment). |
+| `full_review` | `'false'` | Force one full review even with `checkpoint_range` enabled. The run still records a new checkpoint. |
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    sticky_summary: 'true'
+    checkpoint_range: 'true'
+```
+
+**When in doubt, this reviews the full range.** A checkpoint is used only when every one of these holds; otherwise the run reviews `merge-base..head` exactly as it does today, and the reason is reported in the `range_summary` output and the step log:
+
+| Reason | The run reviewed the full range because |
+|--------|------------------------------------------|
+| `disabled` | `checkpoint_range` is not `'true'` |
+| `sticky_disabled` | `sticky_summary` is not `'true'`, so there is nowhere durable to keep a checkpoint |
+| `manual_full_review` | `full_review: 'true'` was requested |
+| `event_full_scope` | the PR was reopened or marked ready for review — both ask for a fresh look at the whole diff |
+| `no_summary_comment` | the PR has no sticky summary yet (the first run) |
+| `author_unverified` | the summary comment was not written by the identity this run expects (see the trust boundary below) |
+| `corrupt_checkpoint` | the summary carries no readable checkpoint marker (absent, malformed, or two of them) |
+| `schema_invalid` | the marker is for another PR, another marker version, or records a run that did not complete |
+| `base_changed` | the base ref or the merge-base moved, so the diff basis is no longer the one the checkpoint was taken against |
+| `config_changed` | the model, language, `llm_protocol` (or an inherited `OCR_LLM_PROTOCOL`), `llm_extra_body`, `llm_reasoning_effort`, `llm_extra_headers`, `llm_auth_header`, `llm_timeout`, `effort`, `max_tokens_budget`, `background`, routing inputs, the resolved OCR version, or the contents of `rule` / `.opencodereview/rule.json` changed — or `ocr version` printed nothing, so the version could not be established at all |
+| `not_ancestor` | the checkpoint commit is in this clone but is not on the new head's history (the branch was reset to an earlier commit) |
+| `unknown_object` | the checkpoint commit is not in this clone, so ancestry could not be checked — where a force-push usually lands, since the replaced commit is no longer fetched |
+| `rule_unreadable` | a rule file was given but could not be read, so no stored fingerprint can be trusted to mean "same rules" |
+| `resolver_error` | the comment could not be read, or `git merge-base --is-ancestor` could not run |
+
+One reason is not a fallback: `same_head_noop`, when the recorded checkpoint already *is* the current head. There is nothing to review, so the run leaves the existing summary comment exactly as it is instead of replacing it with "No comments generated".
+
+These outputs report what happened. All of them are empty when `checkpoint_range` is not enabled:
+
+| Output | Value |
+|--------|-------|
+| `range_mode` | `checkpoint` or `full` |
+| `range_reason` | the reason from the table above |
+| `range_summary` | mode, reason and range in one line, e.g. `checkpoint (ok): <from>..<to>` |
+| `range_from` | the commit the review started from, empty for a full review |
+| `range_to` | the head the review ran up to |
+| `checkpoint_before` | the head recorded by the marker that was read, whether or not it was used |
+| `ancestry` | `ancestor`, `not_ancestor`, `unknown_object`, `error`, or empty when ancestry was not probed |
+| `source_run` | the workflow run id that wrote the marker that was read |
+| `checkpoint_after` | the head recorded as the new checkpoint, or empty when the run did not advance one |
+
+Three properties are worth knowing before you enable it:
+
+- **Widen-only.** The start of the range only ever moves back. An older checkpoint produces a wider review, never a narrower one, and a checkpoint only advances past a run whose manifest reported `terminal_state: complete`, with no blocking publication failures, and whose summary comment actually published. Findings proven to be outside the PR diff are included in that summary and do not block the checkpoint, even on the first run; they still count toward `comments_failed` because they could not be posted inline. API failures and unresolved locations without sufficient diff data still block advancement. A run that fails halfway carries the previous checkpoint forward unchanged rather than skipping the range it did not review — and a run that cannot read the existing marker leaves it in place rather than erasing it.
+- **Same-head reruns change nothing.** Re-running the workflow without pushing reports `same_head_noop` and leaves the previous run's summary untouched.
+- **The sticky summary shows the latest range, not the whole PR.** The summary comment is rewritten on every run, so findings it reported for an earlier range (findings with no line information, routed findings, warnings) are replaced by the new range's. When the range narrows, **Incremental review only** appears near the top. Expand **Review info** to see the base and head commit SHAs. Inline review comments are separate comments and stay. If you rely on the summary as a running list for the whole PR, use `full_review: 'true'` to rebuild it, or leave `checkpoint_range` off.
+
+> **Caveat — what `complete` covers.** `terminal_state: complete` means nothing in the set the run *selected* failed. Items the run waived, or excluded before selection (unsupported files, size limits), are inside that guarantee. So a checkpoint means "everything this configuration chose to review was reviewed", not "every byte of the diff was read". Changing the configuration invalidates the checkpoint (`config_changed`), which is what keeps that promise honest across runs.
+
+> **Custom rules are fingerprinted by content.** Both rule sources are covered by their *contents*, not just their paths: the file you pass as `rule`, and the repo's own `.opencodereview/rule.json`, which OCR loads whether or not `rule` is set. Editing either invalidates the checkpoint (`config_changed`), so the next run re-reviews from the merge-base under the new rules rather than narrowing to the newest commits. The built-in rule set is embedded in the binary and moves with `ocr_version`, which is already part of the fingerprint. A rule file that exists but cannot be read forces a full review (`rule_unreadable`).
+
+> **Caveat — the trust boundary is write permission.** The checkpoint is read only from a comment GitHub attributes to the writer this run expects. On the default `github_token` that is exactly one app, `github-actions`, since the default token always belongs to it: a marker in a comment posted by any other bot — `dependabot[bot]`, a linter app, another workflow's App — is rejected. If you pass your own `github_token`, the run cannot learn which app that token belongs to (there is no API an installation token can call for it), so the check widens to "any writer GitHub attributes to a bot" and any bot that can post an issue comment carrying the summary marker is trusted. A comment from a human account is rejected either way, even when it names an app, since GitHub sets `performed_via_github_app` for comments people write through an App as well. What GitHub attests is who *posted* the comment, not that its body is unmodified: anyone with write permission on the repository can edit a bot comment and move the checkpoint forward, causing a range to be skipped. The boundary this buys is "write-permission holders are trusted" — a fork contributor, who is exactly the untrusted party under `pull_request_target`, posts as themselves and so cannot plant or alter a marker. If that is not an acceptable assumption for your repository, leave `checkpoint_range` off.
+>
+> Because a sticky summary keeps its original author, switching a repository from a custom App token to the default one leaves the old comment attributed to the old app, and every run reports `author_unverified` until that comment is deleted. That is the fail-closed direction (a full review, never a skipped range), and the step log names the app it expected.
+
+### Resolve outdated review threads
+
+Over a long PR, the bot's inline comments pile up on code that no longer exists. `resolve_outdated` closes those threads, using GitHub's own `isOutdated` flag — no LLM is involved in the decision, and the action only ever touches threads GitHub has already marked outdated.
+
+| Value | Behavior |
+|-------|----------|
+| `'false'` (default) | Does nothing. No GraphQL calls are made at all. |
+| `'report'` | Lists what would be resolved, and why each other thread was skipped. Changes nothing. |
+| `'true'` | Resolves them. |
+
+Start with `'report'` for a few PRs and read the `[resolve-outdated]` log line before switching to `'true'`.
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    resolve_outdated: 'report'
+```
+
+`'true'` needs `contents: write` (see below). Rather than adding that to the job that
+reviews the diff, keep it in a job of its own that never checks out the pull request:
+
+```yaml
+jobs:
+  review:
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: alibaba/open-code-review@main
+        with:
+          resolve_outdated: 'false'
+
+  resolve:
+    needs: review
+    # No actions/checkout in this job. The token that can write to the
+    # repository is never in a process that has the PR's code in it.
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: alibaba/open-code-review@main
+        with:
+          resolve_outdated: 'true'
+```
+
+A thread is left alone unless **the action created it**. Ownership is decided by the marker OCR writes into every inline comment it posts, not by the comment's author — under the default `GITHUB_TOKEN` every workflow in your repository posts as `github-actions[bot]`, so a sibling workflow's review threads would otherwise be indistinguishable from OCR's own. Beyond that, a thread is left alone whenever **a human has replied** to it, when it is already resolved, when a finding from the current run still covers its lines, or when it has more comments than one API page returns (so a reply the action cannot see is never resolved over). Resolution also runs only after a run that actually produced findings: a run that failed to parse OCR's output, or that reported nothing, resolves nothing — "the model said nothing this time" is not evidence the old findings are gone. At most 50 threads are resolved per run; the rest carry over to the next one. Resolution is sequential and paced by `OCR_SUCCESS_DELAY` (2000 ms by default) to stay clear of GitHub's secondary rate limiter, so a full batch of 50 adds roughly 100 s to the job — lower `OCR_SUCCESS_DELAY` if that matters more to you than the pacing.
+
+Outputs: `comments_resolved` (threads resolved, `'true'` mode) and `comments_resolved_preview` (candidate threads found, `'report'` mode). The preview is the uncapped count, so a 60-thread backlog previews as 60 even though a run resolves at most 50. Both are always present.
+
+Things worth knowing before you turn this on:
+
+- **`'true'` requires `contents: write`, and `pull-requests: write` will not do.** GitHub gates `resolveReviewThread` on repository write access rather than on the pull-request scope, and for an Actions token that access comes from Contents. Measured on a scratch PR with three jobs differing only in their `permissions:` block: `pull-requests: write` with `contents: read` returns `FORBIDDEN`, while `contents: write` with only `pull-requests: read` resolves the thread. Without the permission the action logs a warning naming it and continues, so the review itself still posts.
+- **`'report'` cannot tell you whether `'true'` would work.** It issues no mutation, so it never learns whether the token has the permission, and a clean-looking preview can still hit `FORBIDDEN` the moment you switch over. GraphQL's `viewerCanResolve` looks like the answer and is not: in the measurement above it read `false` in all three jobs, including the two whose mutations then succeeded.
+- **A force-push can mark a live finding's thread outdated.** GitHub sets `isOutdated` when the thread's lines are no longer in the diff, and it stays set even after a force-push that lands identical content, so a rebase can outdate a thread whose finding is still real. The current-run overlap check catches this when the model re-reports the finding; if it doesn't, the thread closes while the problem remains. This is the main reason to run `'report'` first.
+- **It only does anything on re-runs.** A thread can only become outdated after a later push, so the feature is exercised only by workflows that review on update (`types: [opened, synchronize, reopened]`, as in the sample workflow above). This repository's own review workflow triggers on `opened` only and never reaches the resolution path — do not read its runs as evidence the feature works for you.
+- **The run's findings and GitHub's `isOutdated` can be computed against different commits.** Findings are posted against the head the review actually ran on (`resolved_head` in the result manifest), while GitHub recomputes `isOutdated` against the pull request's current head. A push that lands mid-run leaves a window where a thread is outdated relative to code this run never saw. Same class as the force-push case above, and the same mitigation.
+- **Resolving is not deleting.** Resolved threads collapse but stay readable, and anyone can unresolve one.
 
 ### Adjust retry and delay settings
 
@@ -344,12 +600,26 @@ OCR supports both OpenAI and Anthropic API formats:
   - Self-hosted models (vLLM, Ollama, etc.)
 - **Anthropic APIs** (set variable `OCR_LLM_USE_ANTHROPIC=true`, i.e. `llm_use_anthropic: true`):
   - Anthropic Claude models
+- **OpenAI Responses API** (`llm_protocol: openai-responses`):
+  - Reasoning models used with function tools, or endpoints that only serve `/v1/responses`
+
+`llm_protocol` (`anthropic`, `openai` or `openai-responses`) takes precedence over `llm_use_anthropic` when set, and `llm.use_anthropic` is mirrored from it. An `OCR_LLM_PROTOCOL` variable in the job environment is honoured the same way when the input is empty.
+
+```yaml
+- uses: alibaba/open-code-review@main
+  with:
+    llm_url: ${{ vars.OCR_LLM_URL }}
+    llm_auth_token: ${{ secrets.OCR_LLM_TOKEN }}
+    llm_model: ${{ vars.OCR_LLM_MODEL }}
+    llm_use_anthropic: 'false'
+    llm_protocol: openai-responses
+```
 
 ## Troubleshooting
 
 ### Common Issues
 
-1. **Job fails / "Failed to parse OCR output"**: When `ocr review` exits non-zero the action fails the job with that exit code (the comment-posting step is skipped); a zero exit with malformed JSON surfaces as a parse error in the summary. In both cases, check that `OCR_LLM_URL` and `OCR_LLM_AUTH_TOKEN` are set correctly, then inspect the uploaded `ocr-stderr.log` artifact (also printed in the "Run OpenCodeReview" step log) for the underlying error.
+1. **Job fails / "Failed to parse OCR output"**: When `ocr review` exits non-zero the action attempts to publish any usable report from that invocation before failing the job with the same exit code; a zero exit with malformed JSON surfaces as a parse error in the summary. In both cases, check that `OCR_LLM_URL` and `OCR_LLM_AUTH_TOKEN` are set correctly, then inspect the uploaded `ocr-stderr.log` artifact (also printed in the "Run OpenCodeReview" step log) for the underlying error.
 2. **"Cannot find merge-base"**: The action fetches full history (`fetch-depth: 0`) and the PR head (`git fetch origin pull/<n>/head`); if this still fails, ensure `permissions: contents: read` is set and the base branch is accessible (e.g., not deleted).
 3. **Review comments not on the expected lines**: Comments are attached to the PR head commit. If a comment's line falls outside the current diff (the PR was force-pushed or updated mid-review), GitHub rejects the inline post and the comment is rendered in the summary instead. The workflow's concurrency group cancels stale runs on new pushes.
 4. **No summary or comments at all**: Confirm the job's `permissions` include `pull-requests: write`, and that `github_token` (defaults to `${{ github.token }}`) is not overridden with a token lacking those scopes.
@@ -360,7 +630,7 @@ The action does not use an `OCR_DEBUG` flag. To diagnose a run:
 
 - **Artifacts**: with `upload_artifacts: 'true'` (the default), the raw `ocr-result.json` and `ocr-stderr.log` are uploaded as workflow artifacts named `ocr-review-result-<run_id>-<run_attempt>`. Download them from the run's **Artifacts** section.
 - **Step log**: the "Run OpenCodeReview" step prints both the JSON result and stderr to the workflow log.
-- **Action outputs**: the step exposes `comments_total`, `comments_inline`, `comments_skipped`, `comments_failed`, and `summary_comment_url` outputs — inspect them in the job's step outputs.
+- **Action outputs**: the step exposes `comments_total`, `comments_inline`, `comments_skipped`, `comments_routed`, `comments_failed`, `comments_resolved`, `comments_resolved_preview`, and `summary_comment_url` outputs — inspect them in the job's step outputs.
 - **GitHub step debug**: for verbose Actions runner diagnostics, enable the repository secret `ACTIONS_STEP_DEBUG=true` (standard GitHub Actions mechanism).
 
 To stop uploading the raw artifacts, set `upload_artifacts: 'false'`.

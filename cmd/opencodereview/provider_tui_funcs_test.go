@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -198,17 +203,25 @@ func TestRenderListName_Inactive(t *testing.T) {
 func TestCloneProviderEntry_WithExtraBody(t *testing.T) {
 	orig := ProviderEntry{
 		APIKey:     "key",
+		APIKeyCmd:  "op read op://dev/anthropic/api-key",
 		URL:        "http://localhost",
 		Protocol:   "openai",
 		Model:      "gpt-4",
 		Models:     []string{"gpt-4", "gpt-3.5"},
 		AuthHeader: "Authorization",
+		TimeoutSec: 45,
 		ExtraBody:  map[string]any{"temperature": 0.7, "stream": true},
+		ExtraHeaders: map[string]string{
+			"X-Trace": "on",
+		},
 	}
 	clone := cloneProviderEntry(orig)
 
 	if clone.APIKey != orig.APIKey || clone.URL != orig.URL || clone.Protocol != orig.Protocol {
 		t.Error("basic fields not copied")
+	}
+	if clone.APIKeyCmd != orig.APIKeyCmd {
+		t.Errorf("APIKeyCmd not copied: got %q, want %q", clone.APIKeyCmd, orig.APIKeyCmd)
 	}
 	if len(clone.Models) != 2 || clone.Models[0] != "gpt-4" {
 		t.Errorf("Models not cloned: %v", clone.Models)
@@ -229,6 +242,22 @@ func TestCloneProviderEntry_WithExtraBody(t *testing.T) {
 	if len(orig.Models) != 2 {
 		t.Error("modifying clone should not affect original Models")
 	}
+
+	if clone.TimeoutSec != orig.TimeoutSec {
+		t.Errorf("TimeoutSec not copied: got %d, want %d", clone.TimeoutSec, orig.TimeoutSec)
+	}
+	if clone.ExtraHeaders == nil {
+		// Fatal, not Error: writing to the nil map below would panic instead of
+		// reporting which field was dropped.
+		t.Fatal("ExtraHeaders should not be nil")
+	}
+	if clone.ExtraHeaders["X-Trace"] != "on" {
+		t.Errorf("ExtraHeaders not copied: %v", clone.ExtraHeaders)
+	}
+	clone.ExtraHeaders["X-New"] = "1"
+	if _, ok := orig.ExtraHeaders["X-New"]; ok {
+		t.Error("modifying clone should not affect original ExtraHeaders")
+	}
 }
 
 func TestCloneProviderEntry_NilExtraBody(t *testing.T) {
@@ -239,6 +268,93 @@ func TestCloneProviderEntry_NilExtraBody(t *testing.T) {
 	clone := cloneProviderEntry(orig)
 	if clone.ExtraBody != nil {
 		t.Error("ExtraBody should remain nil")
+	}
+	if clone.ExtraHeaders != nil {
+		t.Error("ExtraHeaders should remain nil")
+	}
+}
+
+// cloneProviderEntry lists fields by hand, which is how timeout_sec and
+// extra_headers came to be silently dropped on the save-rollback paths. This
+// fails when a field is added to ProviderEntry but not to the clone: the
+// non-zero check forces the fixture to grow, and DeepEqual then catches the
+// omission. It catches a dropped field, not an aliased one -- DeepEqual
+// compares values, not identity; the sibling tests above cover aliasing.
+func TestCloneProviderEntry_CopiesEveryField(t *testing.T) {
+	orig := ProviderEntry{
+		APIKey:       "key",
+		APIKeyCmd:    "op read op://dev/x/api-key",
+		URL:          "http://localhost",
+		Protocol:     "openai",
+		Model:        "gpt-4",
+		Models:       []string{"gpt-4"},
+		AuthHeader:   "Authorization",
+		TimeoutSec:   45,
+		RetryCodes:   []int{403},
+		ExtraBody:    map[string]any{"temperature": 0.7},
+		ExtraHeaders: map[string]string{"X-Trace": "on"},
+		AWSRegion:    "us-west-2",
+		AWSProfile:   "example-profile",
+		unknownJSONFields: map[string]json.RawMessage{
+			"future_provider": json.RawMessage(`{"value":"preserve-me"}`),
+		},
+	}
+
+	rv := reflect.ValueOf(orig)
+	for i := range rv.NumField() {
+		if rv.Field(i).IsZero() {
+			t.Fatalf("fixture leaves %s zero-valued; set it so the clone is actually checked",
+				rv.Type().Field(i).Name)
+		}
+	}
+
+	if clone := cloneProviderEntry(orig); !reflect.DeepEqual(clone, orig) {
+		t.Errorf("clone dropped a field:\n got %+v\nwant %+v", clone, orig)
+	}
+}
+
+func TestCloneProviderEntry_TimeoutAndRetryCodes(t *testing.T) {
+	orig := ProviderEntry{
+		APIKey:       "key",
+		URL:          "http://localhost",
+		TimeoutSec:   30,
+		RetryCodes:   []int{403, 400},
+		ExtraHeaders: map[string]string{"X-Custom": "val", "X-Other": "val2"},
+	}
+	clone := cloneProviderEntry(orig)
+
+	if clone.TimeoutSec != 30 {
+		t.Errorf("TimeoutSec = %d, want 30", clone.TimeoutSec)
+	}
+	if len(clone.RetryCodes) != 2 || clone.RetryCodes[0] != 403 || clone.RetryCodes[1] != 400 {
+		t.Errorf("RetryCodes = %v, want [403 400]", clone.RetryCodes)
+	}
+	if clone.ExtraHeaders["X-Custom"] != "val" || clone.ExtraHeaders["X-Other"] != "val2" {
+		t.Errorf("ExtraHeaders = %v, want map with X-Custom and X-Other", clone.ExtraHeaders)
+	}
+
+	clone.RetryCodes = append(clone.RetryCodes, 401)
+	if len(orig.RetryCodes) != 2 {
+		t.Error("modifying clone should not affect original RetryCodes")
+	}
+
+	clone.ExtraHeaders["X-New"] = "new"
+	if _, ok := orig.ExtraHeaders["X-New"]; ok {
+		t.Error("modifying clone should not affect original ExtraHeaders")
+	}
+}
+
+func TestCloneProviderEntry_NilRetryCodesAndExtraHeaders(t *testing.T) {
+	orig := ProviderEntry{
+		APIKey: "key",
+		URL:    "http://localhost",
+	}
+	clone := cloneProviderEntry(orig)
+	if clone.RetryCodes != nil {
+		t.Errorf("RetryCodes should remain nil, got %v", clone.RetryCodes)
+	}
+	if clone.ExtraHeaders != nil {
+		t.Errorf("ExtraHeaders should remain nil, got %v", clone.ExtraHeaders)
 	}
 }
 
@@ -942,14 +1058,14 @@ func officialConfigModelTUI(t *testing.T, configPath string, extraModels []strin
 	if !ok {
 		t.Skip("dashscope provider not in registry")
 	}
-	models := []string{"qwen3.7-max"}
+	models := []string{"qwen4-max"}
 	models = append(models, extraModels...)
 	cfg := &Config{
 		Provider: "dashscope",
-		Model:    "qwen3.7-max",
+		Model:    "qwen4-max",
 		Providers: map[string]ProviderEntry{
 			"dashscope": {
-				Model:  "qwen3.7-max",
+				Model:  "qwen4-max",
 				Models: models,
 			},
 		},
@@ -1048,7 +1164,7 @@ func TestModelTUI_Official_AddCustomModelStaysOnList(t *testing.T) {
 	if !llm.ModelListContains(got, "new-model") {
 		t.Errorf("Models = %v, want new-model appended", got)
 	}
-	if m3.existingCfg.Model != "qwen3.7-max" {
+	if m3.existingCfg.Model != "qwen4-max" {
 		t.Errorf("cfg.Model = %q, want active model unchanged", m3.existingCfg.Model)
 	}
 	diskCfg, err := loadOrCreateConfig(configPath)
@@ -1152,8 +1268,8 @@ func TestModelTUI_Official_DeleteUserAddedModel(t *testing.T) {
 	result, _ = m2.Update(yKey())
 	m3 := result.(modelTUIModel)
 	got := m3.existingCfg.Providers["dashscope"].Models
-	if len(got) != 1 || got[0] != "qwen3.7-max" {
-		t.Errorf("Models = %v, want [qwen3.7-max]", got)
+	if len(got) != 1 || got[0] != "qwen4-max" {
+		t.Errorf("Models = %v, want [qwen4-max]", got)
 	}
 
 	diskCfg, err := loadOrCreateConfig(configPath)
@@ -1161,13 +1277,13 @@ func TestModelTUI_Official_DeleteUserAddedModel(t *testing.T) {
 		t.Fatalf("load disk config: %v", err)
 	}
 	if len(diskCfg.Providers["dashscope"].Models) != 1 {
-		t.Errorf("disk Models = %v, want [qwen3.7-max]", diskCfg.Providers["dashscope"].Models)
+		t.Errorf("disk Models = %v, want [qwen4-max]", diskCfg.Providers["dashscope"].Models)
 	}
 }
 
 func TestModelTUI_Official_DeleteBuiltInModelIgnored(t *testing.T) {
 	m := officialConfigModelTUI(t, "", []string{"my-custom-model"})
-	m.modelIdx = modelTUIIdxForName(t, m, "qwen3.7-max")
+	m.modelIdx = modelTUIIdxForName(t, m, "qwen4-max")
 
 	result, _ := m.Update(dKey())
 	m2 := result.(modelTUIModel)
@@ -1183,10 +1299,10 @@ func TestIsUserAddedOfficialModelName_RegistryDuplicateNotUserAdded(t *testing.T
 	}
 	cfg := &Config{
 		Providers: map[string]ProviderEntry{
-			"dashscope": {Models: []string{"qwen3.7-max", "my-custom-model"}},
+			"dashscope": {Models: []string{"qwen4-max", "my-custom-model"}},
 		},
 	}
-	if isUserAddedOfficialModelName("qwen3.7-max", "dashscope", preset.Models, cfg) {
+	if isUserAddedOfficialModelName("qwen4-max", "dashscope", preset.Models, cfg) {
 		t.Error("registry model should not be treated as user-added even when listed in config")
 	}
 	if !isUserAddedOfficialModelName("my-custom-model", "dashscope", preset.Models, cfg) {
@@ -1196,10 +1312,10 @@ func TestIsUserAddedOfficialModelName_RegistryDuplicateNotUserAdded(t *testing.T
 
 func TestModelTUI_Official_RegistryModelNotDeletable(t *testing.T) {
 	m := officialConfigModelTUI(t, "", []string{"my-custom-model"})
-	m.modelIdx = modelTUIIdxForName(t, m, "qwen3.7-max")
+	m.modelIdx = modelTUIIdxForName(t, m, "qwen4-max")
 
-	if m.isUserAddedModel("qwen3.7-max") {
-		t.Error("qwen3.7-max should not be user-added when it is in the registry")
+	if m.isUserAddedModel("qwen4-max") {
+		t.Error("qwen4-max should not be user-added when it is in the registry")
 	}
 
 	result, _ := m.Update(dKey())
@@ -1234,7 +1350,7 @@ func TestModelTUI_CustomProvider_DeleteOnCustomModelInputIgnored(t *testing.T) {
 func TestModelTUI_Official_UserAddedModelShowsDeleteHint(t *testing.T) {
 	m := officialConfigModelTUI(t, "", []string{"my-custom-model"})
 
-	m.modelIdx = modelTUIIdxForName(t, m, "qwen3.7-max")
+	m.modelIdx = modelTUIIdxForName(t, m, "qwen4-max")
 	got := stripANSI(m.View().Content)
 	if strings.Contains(got, "d Delete") {
 		t.Errorf("built-in model should not show d Delete hint; got:\n%s", got)
@@ -1360,7 +1476,7 @@ func TestModelTUI_Official_DeleteActiveUserModelClearsCfg(t *testing.T) {
 	m.existingCfg.Model = "my-custom-model"
 	m.existingCfg.Providers["dashscope"] = ProviderEntry{
 		Model:  "my-custom-model",
-		Models: []string{"qwen3.7-max", "my-custom-model"},
+		Models: []string{"qwen4-max", "my-custom-model"},
 	}
 	m.modelIdx = modelTUIIdxForName(t, m, "my-custom-model")
 
@@ -1613,7 +1729,7 @@ func TestSyncSessionModelSelection_CrossOfficialProviderNoPersist(t *testing.T) 
 	}
 	m.modelIdx = 0
 	for i, name := range m.models() {
-		if name == "glm-5" {
+		if name == "glm-5.3" {
 			m.modelIdx = i
 			break
 		}
@@ -1728,7 +1844,7 @@ func TestSyncSessionModelSelection_RecordsSessionPickForInactiveOfficialProvider
 		}
 	}
 	for i, name := range m.models() {
-		if name == "glm-5" {
+		if name == "glm-5.3" {
 			m.modelIdx = i
 			break
 		}
@@ -1740,8 +1856,8 @@ func TestSyncSessionModelSelection_RecordsSessionPickForInactiveOfficialProvider
 	if m.savedInSession {
 		t.Error("savedInSession should be false for inactive provider")
 	}
-	if got := m.sessionModelPick["baidu-qianfan"]; got != "glm-5" {
-		t.Errorf("sessionModelPick = %q, want glm-5", got)
+	if got := m.sessionModelPick["baidu-qianfan"]; got != "glm-5.3" {
+		t.Errorf("sessionModelPick = %q, want glm-5.3", got)
 	}
 	if _, err := os.Stat(configPath); err == nil {
 		t.Fatal("config file should not be written for inactive provider")
@@ -1776,83 +1892,231 @@ func TestProviderTUI_ResultUsesSessionModelPickWhenSelectionEmpty(t *testing.T) 
 	}
 }
 
-func TestApiKeyStepCanConfirm_OfficialEmptyWithoutEnv(t *testing.T) {
-	t.Setenv("DEEPSEEK_API_KEY", "")
-	cfg := &Config{
-		Provider: "deepseek",
-		Model:    "deepseek-v4-flash",
-		Providers: map[string]ProviderEntry{
-			"deepseek": {Model: "deepseek-v4-flash"},
+// apiKeyStepCanConfirm gates the final Enter of `ocr config provider`. It has to
+// mirror the resolver's precedence (static api_key -> api_key_cmd -> env var):
+// a provider configured with only api_key_cmd renders a blank key field, and
+// blocking it there made the feature unreachable from the documented wizard.
+func TestApiKeyStepCanConfirm(t *testing.T) {
+	tests := []struct {
+		name       string
+		env        string
+		cfg        *Config
+		customTab  bool
+		typedKey   string
+		wantOK     bool
+		wantErrMsg string
+	}{
+		{
+			name: "official saved api_key",
+			cfg: &Config{
+				Provider:  "deepseek",
+				Providers: map[string]ProviderEntry{"deepseek": {APIKey: "keep-me"}},
+			},
+			wantOK: true,
+		},
+		{
+			name:     "official typed key",
+			cfg:      &Config{Provider: "deepseek", Providers: map[string]ProviderEntry{"deepseek": {}}},
+			typedKey: "sk-typed",
+			wantOK:   true,
+		},
+		{
+			name: "official api_key_cmd only",
+			cfg: &Config{
+				Provider:  "deepseek",
+				Providers: map[string]ProviderEntry{"deepseek": {APIKeyCmd: "op read op://dev/deepseek/api-key"}},
+			},
+			wantOK: true,
+		},
+		{
+			name:       "official nothing configured",
+			cfg:        &Config{Provider: "deepseek", Providers: map[string]ProviderEntry{"deepseek": {}}},
+			wantOK:     false,
+			wantErrMsg: "API key is required (configure it, set providers.deepseek.api_key_cmd, or set $DEEPSEEK_API_KEY)",
+		},
+		{
+			// The resolver treats a whitespace-only command as unset, so opening the
+			// gate on one would save a config it then refuses to resolve.
+			name: "official whitespace-only api_key_cmd",
+			cfg: &Config{
+				Provider:  "deepseek",
+				Providers: map[string]ProviderEntry{"deepseek": {APIKeyCmd: "   "}},
+			},
+			wantOK:     false,
+			wantErrMsg: "API key is required (configure it, set providers.deepseek.api_key_cmd, or set $DEEPSEEK_API_KEY)",
+		},
+		{
+			name:   "official env var set",
+			env:    "sk-from-env",
+			cfg:    &Config{Provider: "deepseek", Providers: map[string]ProviderEntry{"deepseek": {}}},
+			wantOK: true,
+		},
+		{
+			name:   "official external auth",
+			cfg:    &Config{Provider: "chatgpt", Providers: map[string]ProviderEntry{"chatgpt": {}}},
+			wantOK: true,
+		},
+		{
+			name:      "custom saved api_key",
+			customTab: true,
+			cfg: &Config{
+				Provider:        "stepfun",
+				CustomProviders: map[string]ProviderEntry{"stepfun": {APIKey: "sk-custom"}},
+			},
+			wantOK: true,
+		},
+		{
+			name:      "custom api_key_cmd only",
+			customTab: true,
+			cfg: &Config{
+				Provider:        "stepfun",
+				CustomProviders: map[string]ProviderEntry{"stepfun": {APIKeyCmd: "op read op://dev/stepfun/api-key"}},
+			},
+			wantOK: true,
+		},
+		{
+			name:       "custom nothing configured",
+			customTab:  true,
+			cfg:        &Config{Provider: "stepfun", CustomProviders: map[string]ProviderEntry{"stepfun": {}}},
+			wantOK:     false,
+			wantErrMsg: "API key is required (configure it or set custom_providers.stepfun.api_key_cmd)",
+		},
+		{
+			name:      "custom whitespace-only api_key_cmd",
+			customTab: true,
+			cfg: &Config{
+				Provider:        "stepfun",
+				CustomProviders: map[string]ProviderEntry{"stepfun": {APIKeyCmd: "  \t "}},
+			},
+			wantOK:     false,
+			wantErrMsg: "API key is required (configure it or set custom_providers.stepfun.api_key_cmd)",
 		},
 	}
-	m := newProviderTUI(cfg, "")
-	m.activeTab = tabOfficial
-	m.step = stepAPIKey
 
-	ok, errMsg := m.apiKeyStepCanConfirm()
-	if ok {
-		t.Fatal("expected confirmation to be blocked")
-	}
-	if errMsg != "API key is required (or set $DEEPSEEK_API_KEY)" {
-		t.Errorf("errMsg = %q", errMsg)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DEEPSEEK_API_KEY", tc.env)
+			m := newProviderTUI(tc.cfg, "")
+			if tc.customTab {
+				m.activeTab = tabCustom
+				m.customIdx = 0
+			} else {
+				m.activeTab = tabOfficial
+			}
+			m.step = stepAPIKey
+			// loadExistingAPIKey is what the wizard runs on entering the step, and
+			// is the only thing that populates apiKeyOriginal / the mask.
+			m.loadExistingAPIKey()
+			if tc.typedKey != "" {
+				m.apiKeyInput.SetValue(tc.typedKey)
+			}
+
+			ok, errMsg := m.apiKeyStepCanConfirm()
+			if ok != tc.wantOK {
+				t.Fatalf("apiKeyStepCanConfirm() ok = %v, want %v (errMsg = %q)", ok, tc.wantOK, errMsg)
+			}
+			if errMsg != tc.wantErrMsg {
+				t.Errorf("errMsg = %q, want %q", errMsg, tc.wantErrMsg)
+			}
+		})
 	}
 }
 
-func TestApiKeyStepCanConfirm_OfficialEmptyWithEnv(t *testing.T) {
-	t.Setenv("DEEPSEEK_API_KEY", "sk-from-env")
-	cfg := &Config{
-		Provider: "deepseek",
-		Model:    "deepseek-v4-flash",
-		Providers: map[string]ProviderEntry{
-			"deepseek": {Model: "deepseek-v4-flash"},
+// The Manual tab's auth-token gate is the legacy twin of apiKeyStepCanConfirm:
+// llm.auth_token_cmd has to stand in for an empty field the same way.
+func TestHandleManualFormEnter_AuthTokenGate(t *testing.T) {
+	tests := []struct {
+		name        string
+		llmCfg      LlmConfig
+		typedToken  string
+		wantAdvance bool
+		// wantAPIKey is the token result() must persist once the step confirms.
+		wantAPIKey string
+	}{
+		{
+			name:        "saved auth_token",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m", AuthToken: "tok-saved"},
+			wantAdvance: true,
+			wantAPIKey:  "tok-saved",
+		},
+		{
+			name:        "typed token",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m"},
+			typedToken:  "tok-typed",
+			wantAdvance: true,
+			wantAPIKey:  "tok-typed",
+		},
+		{
+			name:        "auth_token_cmd only",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m", AuthTokenCmd: "op read op://dev/gw/token"},
+			wantAdvance: true,
+		},
+		{
+			// auth_token_cmd opens the gate, so whitespace typed at this step
+			// confirms. It must not be saved as auth_token: a non-empty token
+			// wins precedence and would silently shadow the working command.
+			name:        "auth_token_cmd with whitespace-only token",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m", AuthTokenCmd: "op read op://dev/gw/token"},
+			typedToken:  " ",
+			wantAdvance: true,
+		},
+		{
+			name:        "nothing configured",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m"},
+			wantAdvance: false,
+		},
+		{
+			// Same rule as the api_key_cmd gate: the resolver reads a
+			// whitespace-only command as unset, so it must not open the gate here.
+			name:        "whitespace-only auth_token_cmd",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m", AuthTokenCmd: "   "},
+			wantAdvance: false,
+		},
+		{
+			name:        "whitespace-only token",
+			llmCfg:      LlmConfig{URL: "http://existing", Model: "m"},
+			typedToken:  "   ",
+			wantAdvance: false,
 		},
 	}
-	m := newProviderTUI(cfg, "")
-	m.activeTab = tabOfficial
-	m.step = stepAPIKey
 
-	ok, errMsg := m.apiKeyStepCanConfirm()
-	if !ok {
-		t.Fatalf("expected confirmation allowed, errMsg = %q", errMsg)
-	}
-}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newProviderTUI(&Config{Llm: tc.llmCfg}, "")
+			m.activeTab = tabManual
+			m.inManualForm = true
+			m.manualStep = manualStepAuthToken
+			if tc.typedToken != "" {
+				m.manualTokenInput.SetValue(tc.typedToken)
+			}
 
-func TestApiKeyStepCanConfirm_CustomEmpty(t *testing.T) {
-	cfg := &Config{
-		Provider: "stepfun",
-		CustomProviders: map[string]ProviderEntry{
-			"stepfun": {APIKey: ""},
-		},
-	}
-	m := newProviderTUI(cfg, "")
-	m.activeTab = tabCustom
-	m.customIdx = 0
-	m.step = stepAPIKey
+			result, _ := m.handleManualFormEnter()
+			m2 := result.(providerTUIModel)
 
-	ok, errMsg := m.apiKeyStepCanConfirm()
-	if ok {
-		t.Fatal("expected confirmation to be blocked")
-	}
-	if errMsg != "API key is required" {
-		t.Errorf("errMsg = %q", errMsg)
-	}
-}
-
-func TestApiKeyStepCanConfirm_MaskedSavedKey(t *testing.T) {
-	cfg := &Config{
-		Provider: "deepseek",
-		Providers: map[string]ProviderEntry{
-			"deepseek": {APIKey: "keep-me"},
-		},
-	}
-	m := newProviderTUI(cfg, "")
-	m.activeTab = tabOfficial
-	m.step = stepAPIKey
-	m.loadExistingAPIKey()
-
-	ok, errMsg := m.apiKeyStepCanConfirm()
-	if !ok {
-		t.Fatalf("expected confirmation allowed, errMsg = %q", errMsg)
+			if tc.wantAdvance {
+				if m2.manualStep != manualStepAuthHeader {
+					t.Fatalf("manualStep = %d, want manualStepAuthHeader (%d); formError = %q",
+						m2.manualStep, manualStepAuthHeader, m2.formError)
+				}
+				if m2.formError != "" {
+					t.Errorf("formError = %q, want empty", m2.formError)
+				}
+				if got := m2.result().apiKey; got != tc.wantAPIKey {
+					t.Errorf("result().apiKey = %q, want %q", got, tc.wantAPIKey)
+				}
+				return
+			}
+			if m2.manualStep != manualStepAuthToken {
+				t.Fatalf("manualStep = %d, want to stay on manualStepAuthToken (%d)",
+					m2.manualStep, manualStepAuthToken)
+			}
+			if m2.formError != manualAuthTokenRequiredError {
+				t.Errorf("formError = %q, want %q", m2.formError, manualAuthTokenRequiredError)
+			}
+			if !strings.Contains(m2.formError, "llm.auth_token_cmd") {
+				t.Errorf("formError should name llm.auth_token_cmd, got %q", m2.formError)
+			}
+		})
 	}
 }
 
@@ -1908,6 +2172,31 @@ func TestProviderTUIView_ManualForm_WithError(t *testing.T) {
 	}
 }
 
+// The URL error is rendered under the URL input, so the user sees it next to
+// the value to fix instead of below the other fields.
+func TestProviderTUIView_ManualForm_URLErrorUnderField(t *testing.T) {
+	m := newProviderTUI(&Config{}, "")
+	m.activeTab = tabManual
+	m.inManualForm = true
+	m.manualStep = manualStepURL
+	m.manualURLInput.SetValue("api.example.com/v1")
+
+	out, _ := m.handleManualFormEnter()
+	view := stripANSI(out.(providerTUIModel).View().Content)
+
+	errIdx := strings.Index(view, "Invalid URL")
+	if errIdx < 0 {
+		t.Fatalf("expected the URL error in the view, got:\n%s", view)
+	}
+	protocolIdx := strings.Index(view, "Protocol:")
+	if protocolIdx < 0 {
+		t.Fatalf("expected the Protocol field in the view, got:\n%s", view)
+	}
+	if errIdx > protocolIdx {
+		t.Errorf("URL error should be rendered above the Protocol field, got:\n%s", view)
+	}
+}
+
 func TestProviderTUIView_ManualTab_WithExistingConfig(t *testing.T) {
 	cfg := &Config{
 		Llm: LlmConfig{URL: "http://existing", Model: "old-model"},
@@ -1943,5 +2232,30 @@ func TestProviderTUIView_StepModel_CustomTabDeleteHelp(t *testing.T) {
 	got = stripANSI(m.View().Content)
 	if !strings.Contains(got, "d Delete") {
 		t.Errorf("custom model row should show d Delete hint; got:\n%s", got)
+	}
+}
+
+// TestModelTUI_ShowsEffectiveBaseURL verifies that the model picker displays
+// the effective Base URL when a configured override is set on the provider.
+func TestModelTUI_ShowsEffectiveBaseURL(t *testing.T) {
+	preset, _ := llm.LookupProvider("litellm")
+	preset.BaseURL = "https://gateway.internal:8000/v1"
+	m := newModelTUI(preset, "openai/gpt-5.4")
+
+	got := stripANSI(m.View().Content)
+	if !strings.Contains(got, "Base URL: https://gateway.internal:8000/v1") {
+		t.Errorf("model picker view should show Base URL; got:\n%s", got)
+	}
+}
+
+// TestModelTUI_ShowsPresetBaseURLWhenNoOverride verifies that the model picker
+// shows the preset Base URL when no override is configured.
+func TestModelTUI_ShowsPresetBaseURLWhenNoOverride(t *testing.T) {
+	preset, _ := llm.LookupProvider("litellm")
+	m := newModelTUI(preset, "openai/gpt-5.4")
+
+	got := stripANSI(m.View().Content)
+	if !strings.Contains(got, "Base URL: http://localhost:4000/v1") {
+		t.Errorf("model picker view should show preset Base URL; got:\n%s", got)
 	}
 }

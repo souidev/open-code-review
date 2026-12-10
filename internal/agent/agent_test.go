@@ -1,18 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/alibaba/open-code-review/internal/config/template"
 	"github.com/alibaba/open-code-review/internal/config/toolsconfig"
+	"github.com/alibaba/open-code-review/internal/diff"
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/model"
+	"github.com/alibaba/open-code-review/internal/reviewtask"
 	"github.com/alibaba/open-code-review/internal/session"
+	"github.com/alibaba/open-code-review/internal/stdout"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
+
+func TestComparisonPlanningReferences(test *testing.T) {
+	entries, err := toolsconfig.LoadDefault()
+	if err != nil {
+		test.Fatal(err)
+	}
+	base, err := toolsconfig.Resolve(entries, []string{"code_search", "file_read", "file_read_diff", "file_find"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	before := formatToolDefs(base)
+	derived, err := toolsconfig.WithComparisonSides(base)
+	if err != nil {
+		test.Fatal(err)
+	}
+	text := formatToolDefs(derived)
+	if strings.Count(text, "  - side:") != 3 || strings.Contains(text, "side: The side of the current comparison to access. Defaults to new. Paths and line numbers belong to the selected side. (required)") {
+		test.Fatalf("incorrect planning parameters: %s", text)
+	}
+	if strings.Contains(before, "  - side:") || formatToolDefs(base) != before {
+		test.Fatal("comparison planning contaminated current-only references")
+	}
+}
 
 type fakeAgentClient struct {
 	responses []*llm.ChatResponse
@@ -56,11 +89,11 @@ func agentTaskDoneResponse() *llm.ChatResponse {
 func codeCommentResponse(path string) *llm.ChatResponse {
 	content := ""
 	args := map[string]any{
-		"path": path,
 		"comments": []any{
 			map[string]any{
 				"content":       "potential null pointer",
 				"existing_code": "foo := bar.Baz()",
+				"path":          path,
 			},
 		},
 	}
@@ -84,7 +117,12 @@ func codeCommentResponse(path string) *llm.ChatResponse {
 	}
 }
 
-func TestBuildFilterCommentsJSON(t *testing.T) {
+// TestBuildGroupFilterCommentsJSON covers the group-level serialization: the
+// filter sees one flat, globally indexed list spanning every file in the group,
+// so each entry must carry its own path — that is what lets the model tell which
+// diff a candidate comment belongs to, and what parseFilterToolCalls' c-N indices
+// are resolved against.
+func TestBuildGroupFilterCommentsJSON(t *testing.T) {
 	tests := []struct {
 		name     string
 		comments []model.LlmComment
@@ -98,16 +136,16 @@ func TestBuildFilterCommentsJSON(t *testing.T) {
 		{
 			name: "single comment",
 			comments: []model.LlmComment{
-				{Content: "fix this", ExistingCode: "old code"},
+				{Path: "a.go", Content: "fix this", ExistingCode: "old code"},
 			},
 			wantIDs: []string{"c-0"},
 		},
 		{
-			name: "multiple comments sequential IDs",
+			name: "ids stay sequential across files",
 			comments: []model.LlmComment{
-				{Content: "issue A"},
-				{Content: "issue B", ExistingCode: "existing"},
-				{Content: "issue C"},
+				{Path: "a.go", Content: "issue A"},
+				{Path: "b.xml", Content: "issue B", ExistingCode: "existing"},
+				{Path: "a.go", Content: "issue C"},
 			},
 			wantIDs: []string{"c-0", "c-1", "c-2"},
 		},
@@ -115,10 +153,11 @@ func TestBuildFilterCommentsJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildFilterCommentsJSON(tt.comments)
+			got := buildGroupFilterCommentsJSON(tt.comments)
 
 			var items []struct {
 				ID           string `json:"id"`
+				Path         string `json:"path"`
 				Content      string `json:"content"`
 				ExistingCode string `json:"existing_code,omitempty"`
 			}
@@ -133,6 +172,9 @@ func TestBuildFilterCommentsJSON(t *testing.T) {
 			for i, item := range items {
 				if tt.wantIDs != nil && item.ID != tt.wantIDs[i] {
 					t.Errorf("items[%d].ID = %q, want %q", i, item.ID, tt.wantIDs[i])
+				}
+				if item.Path != tt.comments[i].Path {
+					t.Errorf("items[%d].Path = %q, want %q", i, item.Path, tt.comments[i].Path)
 				}
 				if item.Content != tt.comments[i].Content {
 					t.Errorf("items[%d].Content = %q, want %q", i, item.Content, tt.comments[i].Content)
@@ -217,6 +259,123 @@ func TestParseFilterResponse(t *testing.T) {
 	}
 }
 
+func TestParseFilterToolCalls(t *testing.T) {
+	tests := []struct {
+		name    string
+		calls   []llm.ToolCall
+		total   int
+		wantSet map[int]struct{}
+	}{
+		{
+			name:    "no tool calls",
+			calls:   nil,
+			total:   5,
+			wantSet: nil,
+		},
+		{
+			name: "report_incorrect_comments with IDs",
+			calls: []llm.ToolCall{{
+				Function: llm.FunctionCall{
+					Name:      "report_incorrect_comments",
+					Arguments: `{"comment_ids": ["c-0", "c-2"]}`,
+				},
+			}},
+			total:   5,
+			wantSet: map[int]struct{}{0: {}, 2: {}},
+		},
+		{
+			name: "approve_all_comments returns empty map",
+			calls: []llm.ToolCall{{
+				Function: llm.FunctionCall{
+					Name:      "approve_all_comments",
+					Arguments: `{}`,
+				},
+			}},
+			total:   5,
+			wantSet: map[int]struct{}{},
+		},
+		{
+			name: "ignores non-matching tool names",
+			calls: []llm.ToolCall{{
+				Function: llm.FunctionCall{
+					Name:      "other_tool",
+					Arguments: `{"comment_ids": ["c-0"]}`,
+				},
+			}},
+			total:   5,
+			wantSet: nil,
+		},
+		{
+			name: "out-of-range indices ignored",
+			calls: []llm.ToolCall{{
+				Function: llm.FunctionCall{
+					Name:      "report_incorrect_comments",
+					Arguments: `{"comment_ids": ["c-0", "c-10"]}`,
+				},
+			}},
+			total:   5,
+			wantSet: map[int]struct{}{0: {}},
+		},
+		{
+			name: "invalid JSON arguments falls through",
+			calls: []llm.ToolCall{{
+				Function: llm.FunctionCall{
+					Name:      "report_incorrect_comments",
+					Arguments: `not json`,
+				},
+			}},
+			total:   5,
+			wantSet: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseFilterToolCalls(tt.calls, tt.total)
+			if tt.wantSet == nil {
+				if got != nil {
+					t.Errorf("expected nil, got %v", got)
+				}
+				return
+			}
+			if len(got) != len(tt.wantSet) {
+				t.Fatalf("len = %d, want %d; got %v", len(got), len(tt.wantSet), got)
+			}
+			for idx := range tt.wantSet {
+				if _, ok := got[idx]; !ok {
+					t.Errorf("missing index %d in result", idx)
+				}
+			}
+		})
+	}
+}
+
+// logExclusions switches on the exclusion reason with a `continue` default, so
+// a reason with no case arm is dropped from the log and the filtered count alike.
+func TestLogExclusions_SecretPath(t *testing.T) {
+	agent := New(Args{})
+	decisions := []fileDecision{
+		{Diff: model.Diff{NewPath: ".env"}, Reason: ExcludeSecret},
+	}
+
+	var buf bytes.Buffer
+	restore := stdout.Swap(&buf)
+	agent.logExclusions(decisions)
+	restore()
+
+	got := buf.String()
+	if !strings.Contains(got, ".env") {
+		t.Errorf("log = %q, want it to name the skipped secret path", got)
+	}
+	if !strings.Contains(got, "secret path") {
+		t.Errorf("log = %q, want secret-specific wording, not the path/extension wording", got)
+	}
+	// The rollup only prints when staticSkipped was incremented, so its presence
+	// proves the decision reached a real case arm rather than `default`.
+	if !strings.Contains(got, "Filtered 1 file(s)") {
+		t.Errorf("log = %q, want the secret exclusion counted in the rollup", got)
+	}
+}
+
 func TestExtFromPath(t *testing.T) {
 	a := New(Args{})
 
@@ -295,6 +454,119 @@ func TestFormatToolDefs(t *testing.T) {
 		}
 	})
 
+	t.Run("parameters preserve raw JSON order", func(t *testing.T) {
+		raw := json.RawMessage(`{
+			"name":"code_search",
+			"description":"Search code",
+			"parameters":{
+				"type":"object",
+				"properties":{
+					"query":{"description":"Query string"},
+					"path_glob":{"description":"Path glob"},
+					"case_sensitive":{"description":"Match case"},
+					"max_results":{"description":"Maximum results"}
+				},
+				"required":["query"]
+			}
+		}`)
+		defs := []llm.ToolDef{
+			{
+				Type: "function",
+				Function: llm.FunctionDef{
+					Name:          "code_search",
+					Description:   "Search code",
+					RawDefinition: raw,
+					Parameters: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query": map[string]any{
+								"description": "Query string",
+							},
+							"path_glob": map[string]any{
+								"description": "Path glob",
+							},
+							"case_sensitive": map[string]any{
+								"description": "Match case",
+							},
+							"max_results": map[string]any{
+								"description": "Maximum results",
+							},
+						},
+						"required": []any{"query"},
+					},
+				},
+			},
+		}
+
+		got := formatToolDefs(defs)
+		wantLines := []string{
+			"  - query: Query string (required)",
+			"  - path_glob: Path glob",
+			"  - case_sensitive: Match case",
+			"  - max_results: Maximum results",
+		}
+		last := -1
+		for _, line := range wantLines {
+			idx := strings.Index(got, line)
+			if idx == -1 {
+				t.Fatalf("missing parameter line %q in:\n%s", line, got)
+			}
+			if idx <= last {
+				t.Fatalf("parameter line %q is out of order in:\n%s", line, got)
+			}
+			last = idx
+		}
+	})
+
+	t.Run("fallback parameters are sorted when raw order is unavailable", func(t *testing.T) {
+		defs := []llm.ToolDef{
+			{
+				Type: "function",
+				Function: llm.FunctionDef{
+					Name:        "code_search",
+					Description: "Search code",
+					Parameters: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query": map[string]any{
+								"description": "Query string",
+							},
+							"case_sensitive": map[string]any{
+								"description": "Match case",
+							},
+							"path_glob": map[string]any{
+								"description": "Path glob",
+							},
+							"max_results": map[string]any{
+								"description": "Maximum results",
+							},
+						},
+						"required": []any{"query"},
+					},
+				},
+			},
+		}
+
+		got := formatToolDefs(defs)
+		wantLines := []string{
+			"  - case_sensitive: Match case",
+			"  - max_results: Maximum results",
+			"  - path_glob: Path glob",
+			"  - query: Query string (required)",
+		}
+		last := -1
+		for _, line := range wantLines {
+			idx := strings.Index(got, line)
+			if idx == -1 {
+				t.Fatalf("missing parameter line %q in:\n%s", line, got)
+			}
+			if idx <= last {
+				t.Fatalf("parameter line %q is out of order in:\n%s", line, got)
+			}
+			last = idx
+		}
+	})
+
 	t.Run("tool without parameters", func(t *testing.T) {
 		defs := []llm.ToolDef{
 			{
@@ -327,57 +599,17 @@ func TestFormatToolDefs(t *testing.T) {
 	})
 }
 
-func TestBuildToolDefs(t *testing.T) {
-	funcDef := json.RawMessage(`{"name":"test_tool","description":"a tool","parameters":{}}`)
-
-	entries := []toolsconfig.ToolConfigEntry{
-		{Name: "plan_only", PlanTask: true, MainTask: false, Definition: funcDef},
-		{Name: "main_only", PlanTask: false, MainTask: true, Definition: funcDef},
-		{Name: "both", PlanTask: true, MainTask: true, Definition: funcDef},
-		{Name: "neither", PlanTask: false, MainTask: false, Definition: funcDef},
+// selectionReasons indexes a selection pass by path so the tests can assert on
+// the decision the run and `--preview` now share.
+func selectionReasons(decisions []fileDecision) map[string]ExcludeReason {
+	reasons := make(map[string]ExcludeReason, len(decisions))
+	for _, dec := range decisions {
+		reasons[effectivePath(dec.Diff)] = dec.Reason
 	}
-
-	t.Run("planOnly=true returns plan_task tools", func(t *testing.T) {
-		defs := BuildToolDefs(entries, true)
-		if len(defs) != 2 {
-			t.Fatalf("expected 2 defs, got %d", len(defs))
-		}
-		names := make(map[string]bool)
-		for _, d := range defs {
-			names[d.Function.Name] = true
-		}
-		if !names["test_tool"] {
-			t.Error("expected test_tool in plan defs")
-		}
-	})
-
-	t.Run("planOnly=false returns main_task tools", func(t *testing.T) {
-		defs := BuildToolDefs(entries, false)
-		if len(defs) != 2 {
-			t.Fatalf("expected 2 defs, got %d", len(defs))
-		}
-	})
-
-	t.Run("invalid definition JSON is skipped", func(t *testing.T) {
-		bad := []toolsconfig.ToolConfigEntry{
-			{Name: "bad", PlanTask: true, MainTask: true, Definition: json.RawMessage(`{invalid}`)},
-			{Name: "good", PlanTask: true, MainTask: true, Definition: funcDef},
-		}
-		defs := BuildToolDefs(bad, true)
-		if len(defs) != 1 {
-			t.Fatalf("expected 1 def (bad skipped), got %d", len(defs))
-		}
-	})
-
-	t.Run("empty entries returns nil", func(t *testing.T) {
-		defs := BuildToolDefs(nil, true)
-		if defs != nil {
-			t.Errorf("expected nil, got %v", defs)
-		}
-	})
+	return reasons
 }
 
-func TestFilterLargeDiffs(t *testing.T) {
+func TestSelectFilesTooLarge(t *testing.T) {
 	a := New(Args{
 		Template: template.Template{MaxTokens: 100},
 	})
@@ -387,32 +619,31 @@ func TestFilterLargeDiffs(t *testing.T) {
 		{NewPath: "large.go", Diff: strings.Repeat("word ", 500)},
 	}
 
-	kept := a.filterLargeDiffs(diffs)
-	if len(kept) != 1 {
-		t.Fatalf("expected 1 kept diff, got %d", len(kept))
+	reasons := selectionReasons(a.selectFiles(diffs))
+	if reasons["small.go"] != ExcludeNone {
+		t.Errorf("small.go reason = %q, want selected", reasons["small.go"])
 	}
-	if kept[0].NewPath != "small.go" {
-		t.Errorf("kept wrong file: %s", kept[0].NewPath)
+	if reasons["large.go"] != ExcludeTooLarge {
+		t.Errorf("large.go reason = %q, want %q", reasons["large.go"], ExcludeTooLarge)
 	}
 }
 
-// exactNTokens builds a string that llm.CountTokens reports as exactly n
-// tokens, failing loudly if the tokenizer disagrees so fixture drift cannot
-// silently weaken the boundary assertions below.
+// exactNTokens uses a four-byte fragment that is one cl100k_base token, so it
+// also stays exact under CountTokens' four-bytes-per-token fallback.
 func exactNTokens(t *testing.T, n int) string {
 	t.Helper()
-	s := strings.TrimSpace(strings.Repeat("a ", n))
+	s := strings.Repeat("test", n)
 	if got := llm.CountTokens(s); got != n {
 		t.Fatalf("fixture drift: llm.CountTokens(<%d-token string>) = %d, want %d", n, got, n)
 	}
 	return s
 }
 
-// TestFilterLargeDiffs_Boundary pins the 80% threshold exactly: with
+// TestSelectFilesTooLarge_Boundary pins the 80% threshold exactly: with
 // MaxTokens=100 the limit is 80, so an 80-token diff is kept and an 81-token
-// one is dropped. TestFilterLargeDiffs above uses margins wide enough to pass
-// at any threshold, so it does not pin the value.
-func TestFilterLargeDiffs_Boundary(t *testing.T) {
+// one is dropped. TestSelectFilesTooLarge above uses margins wide enough to
+// pass at any threshold, so it does not pin the value.
+func TestSelectFilesTooLarge_Boundary(t *testing.T) {
 	a := New(Args{
 		Template: template.Template{MaxTokens: 100},
 	})
@@ -422,24 +653,106 @@ func TestFilterLargeDiffs_Boundary(t *testing.T) {
 		{NewPath: "over-limit.go", Diff: exactNTokens(t, 81)},
 	}
 
-	kept := a.filterLargeDiffs(diffs)
-	if len(kept) != 1 {
-		t.Fatalf("expected 1 kept diff, got %d", len(kept))
+	reasons := selectionReasons(a.selectFiles(diffs))
+	if reasons["at-limit.go"] != ExcludeNone {
+		t.Errorf("at-limit.go reason = %q, want selected", reasons["at-limit.go"])
 	}
-	if kept[0].NewPath != "at-limit.go" {
-		t.Errorf("kept wrong file: got %s, want at-limit.go", kept[0].NewPath)
+	if reasons["over-limit.go"] != ExcludeTooLarge {
+		t.Errorf("over-limit.go reason = %q, want %q", reasons["over-limit.go"], ExcludeTooLarge)
 	}
 }
 
-func TestFilterLargeDiffs_ZeroMaxTokens(t *testing.T) {
+func TestSelectFilesTooLarge_ZeroMaxTokens(t *testing.T) {
 	a := New(Args{
 		Template: template.Template{MaxTokens: 0},
 	})
 
-	diffs := []model.Diff{{NewPath: "a.go", Diff: "some diff"}}
-	kept := a.filterLargeDiffs(diffs)
-	if len(kept) != 1 {
-		t.Errorf("expected all kept when MaxTokens=0, got %d", len(kept))
+	diffs := []model.Diff{{NewPath: "a.go", Diff: strings.Repeat("word ", 500)}}
+	if reason := a.selectFiles(diffs)[0].Reason; reason != ExcludeNone {
+		t.Errorf("reason = %q, want selected when MaxTokens=0 disables the size gate", reason)
+	}
+}
+
+func TestReviewItemFingerprintIgnoresTrailingLineEndings(t *testing.T) {
+	base := model.Diff{
+		OldPath: "main.go",
+		NewPath: "main.go",
+		Diff:    "@@ -1 +1 @@\n-old\n+new",
+	}
+	want := reviewItemFingerprint(session.ReviewModeRange, base)
+
+	for name, suffix := range map[string]string{
+		"lf":               "\n",
+		"crlf":             "\r\n",
+		"extra blank line": "\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := base
+			d.Diff += suffix
+			if got := reviewItemFingerprint(session.ReviewModeRange, d); got != want {
+				t.Errorf("fingerprint = %q, want %q", got, want)
+			}
+		})
+	}
+
+	withContextLine := base
+	withContextLine.Diff += "\n "
+	if got := reviewItemFingerprint(session.ReviewModeRange, withContextLine); got == want {
+		t.Error("fingerprint ignored a real trailing context line")
+	}
+}
+
+// TestReviewItemFingerprintStableAcrossPatchPosition pins down the --resume
+// guarantee end to end: the patch splitter leaves position-dependent trailing
+// line endings on each file section, so the fingerprint must be derived from
+// real diff.ParseDiffText output with the target file in different positions.
+func TestReviewItemFingerprintStableAcrossPatchPosition(t *testing.T) {
+	section := func(path, from, to string) string {
+		return "diff --git a/" + path + " b/" + path + "\n" +
+			"--- a/" + path + "\n+++ b/" + path + "\n" +
+			"@@ -1 +1 @@\n-" + from + "\n+" + to + "\n"
+	}
+
+	// Pre-create the files so finalizeDiff's working-tree read succeeds and the
+	// test does not emit spurious "cannot read file" warnings.
+	dir := t.TempDir()
+	for _, name := range []string{"a.go", "z.go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("new\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	target, other := section("a.go", "old", "new"), section("z.go", "x", "y")
+
+	fingerprintOfA := func(t *testing.T, patch string) string {
+		t.Helper()
+		diffs, err := diff.ParseDiffText(context.Background(), patch, dir, "", nil)
+		if err != nil {
+			t.Fatalf("ParseDiffText: %v", err)
+		}
+		for _, d := range diffs {
+			if d.NewPath == "a.go" {
+				return reviewItemFingerprint(session.ReviewModeRange, d)
+			}
+		}
+		t.Fatal("a.go missing from parsed diffs")
+		return ""
+	}
+
+	for _, tc := range []struct {
+		name, last, first string
+	}{
+		// The splitter leaves a trailing newline on whichever file is last.
+		{"plain patch", other + target, target + other},
+		// Workspace mode joins untracked file diffs with "\n\n", so the trailing
+		// run is longer than a single newline.
+		{"untracked join", other + "\n\n" + target + "\n\n", target + "\n\n" + other + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := fingerprintOfA(t, tc.last), fingerprintOfA(t, tc.first); got != want {
+				t.Errorf("fingerprint depends on position in patch:\n last  = %s\n first = %s", got, want)
+			}
+		})
 	}
 }
 
@@ -466,6 +779,12 @@ func TestApplyResumeReusesCompletedItemsAcrossModels(t *testing.T) {
 					Content: "cached comment",
 				}},
 			},
+		},
+		// The checkpoint line alone earns no reuse: coverage is the parent
+		// manifest's to state, so a.go is only eligible because the parent settled
+		// it as completed.
+		Manifest: &session.RunManifest{
+			Coverage: session.Coverage{Completed: []session.CoverageItem{{ItemID: fp, Fingerprint: fp}}},
 		},
 	}
 	collector := tool.NewCommentCollector()
@@ -499,34 +818,145 @@ func TestApplyResumeReusesCompletedItemsAcrossModels(t *testing.T) {
 	}
 }
 
-func TestCountReviewable(t *testing.T) {
-	a := New(Args{})
+func TestApplyResumeWorkspaceReusesCompletedItems(t *testing.T) {
+	diffs := []model.Diff{
+		{OldPath: "a.go", NewPath: "a.go", Diff: "+a", Insertions: 1},
+		{OldPath: "b.go", NewPath: "b.go", Diff: "+b", Insertions: 1},
+	}
+	fp := reviewItemFingerprint(session.ReviewModeWorkspace, diffs[0])
+	resume := &session.ResumeState{
+		SessionID:  "old-workspace-session",
+		Model:      "openai-model",
+		ReviewMode: session.ReviewModeWorkspace,
+		Items: map[string]session.ResumeItem{
+			fp: {
+				FilePath:    "a.go",
+				OldPath:     "a.go",
+				NewPath:     "a.go",
+				Fingerprint: fp,
+				Comments: []model.LlmComment{{
+					Path:    "a.go",
+					Content: "cached workspace comment",
+				}},
+			},
+		},
+		Manifest: &session.RunManifest{
+			Coverage: session.Coverage{Completed: []session.CoverageItem{{ItemID: fp, Fingerprint: fp}}},
+		},
+	}
+	collector := tool.NewCommentCollector()
+	sess := session.New(t.TempDir(), "feature", "openai-model", session.SessionOptions{
+		ReviewMode:  session.ReviewModeWorkspace,
+		ResumedFrom: "old-workspace-session",
+	})
+	defer sess.Finalize()
+	a := New(Args{
+		ReviewMode:       session.ReviewModeWorkspace,
+		Model:            "openai-model",
+		CommentCollector: collector,
+		Resume:           resume,
+		Session:          sess,
+	})
+
+	toDispatch := a.applyResume(diffs)
+	if len(toDispatch) != 1 || toDispatch[0].NewPath != "b.go" {
+		t.Fatalf("toDispatch = %+v, want only b.go", toDispatch)
+	}
+	if comments := collector.Comments(); len(comments) != 1 || comments[0].Content != "cached workspace comment" {
+		t.Fatalf("comments = %+v", comments)
+	}
+}
+
+// TestAgentGettersNil covers the defensive early returns in the accessor
+// methods when the agent (or its session) was never fully constructed, so
+// callers never advertise a resume target that does not exist.
+func TestAgentGettersNil(t *testing.T) {
+	var nilAgent *Agent
+	if got := nilAgent.SessionID(); got != "" {
+		t.Errorf("nil agent SessionID = %q, want empty", got)
+	}
+	if got := nilAgent.RunManifest(); got != nil {
+		t.Errorf("nil agent RunManifest = %v, want nil", got)
+	}
+
+	// An agent with no session must also return the empty/nil sentinels.
+	empty := &Agent{}
+	if got := empty.SessionID(); got != "" {
+		t.Errorf("sessionless SessionID = %q, want empty", got)
+	}
+	if got := empty.RunManifest(); got != nil {
+		t.Errorf("sessionless RunManifest = %v, want nil", got)
+	}
+	if got := empty.ResumeInfo(); got != nil {
+		t.Errorf("resumeless ResumeInfo = %v, want nil", got)
+	}
+}
+
+// TestSummarizeSelection pins what Run reports and keeps: only files that pass
+// every gate are counted as selected, while deletions stay in the working diff
+// set (they are never dispatched but still describe the change).
+func TestSummarizeSelection(t *testing.T) {
+	a := New(Args{Template: template.Template{MaxTokens: 100}})
 	diffs := []model.Diff{
 		{NewPath: "main.go", Insertions: 10, Deletions: 2},
 		{NewPath: "deleted.go", IsDeleted: true, Deletions: 20},
 		{NewPath: "binary.bin", IsBinary: true},
 		{NewPath: "helper.go", Insertions: 5},
+		{NewPath: "huge.go", Diff: strings.Repeat("word ", 500)},
 	}
 
-	count := a.countReviewable(diffs)
-	if count != 2 {
-		t.Errorf("countReviewable = %d, want 2", count)
+	kept, counts := summarizeSelection(a.selectFiles(diffs))
+	if counts.Selected != 2 {
+		t.Errorf("selected = %d, want 2 (main.go, helper.go)", counts.Selected)
+	}
+	if counts.TooLarge != 1 {
+		t.Errorf("tooLarge = %d, want 1 (huge.go)", counts.TooLarge)
+	}
+	var keptPaths []string
+	for _, d := range kept {
+		keptPaths = append(keptPaths, d.NewPath)
+	}
+	want := []string{"main.go", "deleted.go", "helper.go"}
+	if !slices.Equal(keptPaths, want) {
+		t.Errorf("kept = %v, want %v", keptPaths, want)
 	}
 }
 
-func TestBuildChangeFilesExcept(t *testing.T) {
+func TestBuildChangeFilesExceptGroup(t *testing.T) {
 	a := New(Args{})
 	a.diffs = []model.Diff{
-		{NewPath: "main.go", OldPath: "main.go"},
-		{NewPath: "helper.go", OldPath: "helper.go", IsNew: true},
-		{NewPath: "removed.go", OldPath: "removed.go", IsDeleted: true},
-		{NewPath: "renamed.go", OldPath: "old_name.go"},
+		{NewPath: "main.go", OldPath: "main.go", Insertions: 4, Deletions: 2},
+		{NewPath: "moved_new.go", OldPath: "moved_old.go", IsRenamed: true},
+		{NewPath: "helper.go", OldPath: "helper.go", IsNew: true, Insertions: 12},
+		// A deletion as ParseDiffText produces it: NewPath is the sentinel and
+		// the name is in OldPath.
+		{NewPath: "/dev/null", OldPath: "removed.go", IsDeleted: true, Deletions: 30},
+		{NewPath: "renamed.go", OldPath: "old_name.go", IsRenamed: true, Insertions: 5, Deletions: 5},
 		{NewPath: "bin.dat", OldPath: "bin.dat", IsBinary: true},
 	}
 
-	got := a.buildChangeFilesExcept("main.go")
-	if strings.Contains(got, "main.go") {
-		t.Error("excluded file should not appear")
+	// Every member of the group must drop out, not just one file: the group's own
+	// diffs are already in <review_files>, so repeating them here would tell the
+	// model they are outside its review scope.
+	group := []model.Diff{
+		{NewPath: "main.go", OldPath: "main.go"},
+		{NewPath: "moved_new.go", OldPath: "moved_old.go", IsRenamed: true},
+	}
+	got := a.buildChangeFilesExceptGroup(group)
+
+	for _, member := range []string{"main.go", "moved_new.go"} {
+		if strings.Contains(got, member) {
+			t.Errorf("group member %s should not appear", member)
+		}
+	}
+	// A renamed group member is excluded by its old path too, so the file cannot
+	// slip back in under the name it had before the rename.
+	if strings.Contains(got, "moved_old.go") {
+		t.Error("group member's old path should not appear")
+	}
+	// renamed.go is outside the group, so RENAMED must still be reachable.
+	if !strings.Contains(got, "RENAMED") {
+		t.Error("expected RENAMED status for the non-member rename")
 	}
 	if !strings.Contains(got, "ADDED") {
 		t.Error("expected ADDED status for new file")
@@ -534,12 +964,66 @@ func TestBuildChangeFilesExcept(t *testing.T) {
 	if !strings.Contains(got, "DELETED") {
 		t.Error("expected DELETED status")
 	}
-	if !strings.Contains(got, "RENAMED") {
-		t.Error("expected RENAMED status")
+	// Churn stats must follow the path so the model can size up each diff before
+	// requesting it.
+	for _, want := range []string{
+		"ADDED   helper.go (+12/-0)",
+		"DELETED   removed.go (+0/-30)",
+		"RENAMED   renamed.go (+5/-5)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output missing %q", want)
+		}
 	}
 	if strings.Contains(got, "bin.dat") {
 		t.Error("binary files should be skipped")
 	}
+	if strings.Contains(got, "/dev/null") {
+		t.Errorf("a deletion must be listed under its own path, not the /dev/null sentinel; got:\n%s", got)
+	}
+
+	// The separator is emitted before each entry, so a skipped final diff cannot
+	// leave a trailing newline behind. Excluding an entire group (plus binaries)
+	// makes "the last diff is skipped" the common case, so assert the exact string
+	// for both orderings rather than only the substrings above.
+	t.Run("no trailing newline when the last diff is skipped", func(t *testing.T) {
+		a := New(Args{})
+		a.diffs = []model.Diff{
+			{NewPath: "kept.go", OldPath: "kept.go", Insertions: 3, Deletions: 1},
+			{NewPath: "bin.dat", OldPath: "bin.dat", IsBinary: true},
+			{NewPath: "member.go", OldPath: "member.go"},
+		}
+		group := []model.Diff{{NewPath: "member.go", OldPath: "member.go"}}
+		if got, want := a.buildChangeFilesExceptGroup(group), "MODIFIED   kept.go (+3/-1)"; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("entries are newline separated with a skip between them", func(t *testing.T) {
+		a := New(Args{})
+		a.diffs = []model.Diff{
+			{NewPath: "a.go", OldPath: "a.go", Insertions: 1},
+			{NewPath: "member.go", OldPath: "member.go"},
+			{NewPath: "b.go", OldPath: "b.go", IsNew: true, Insertions: 7},
+		}
+		group := []model.Diff{{NewPath: "member.go", OldPath: "member.go"}}
+		want := "MODIFIED   a.go (+1/-0)\nADDED   b.go (+7/-0)"
+		if got := a.buildChangeFilesExceptGroup(group); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("everything excluded yields an empty string", func(t *testing.T) {
+		a := New(Args{})
+		a.diffs = []model.Diff{
+			{NewPath: "member.go", OldPath: "member.go"},
+			{NewPath: "bin.dat", OldPath: "bin.dat", IsBinary: true},
+		}
+		group := []model.Diff{{NewPath: "member.go", OldPath: "member.go"}}
+		if got := a.buildChangeFilesExceptGroup(group); got != "" {
+			t.Errorf("got %q, want empty", got)
+		}
+	})
 }
 
 func TestDispatchSubtasks_WithFakeLLM(t *testing.T) {
@@ -562,7 +1046,7 @@ func TestDispatchSubtasks_WithFakeLLM(t *testing.T) {
 			MaxToolRequestTimes: 10,
 			MainTask: template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: "Review {{diff}} for {{current_file_path}}"},
+					{Role: "user", Content: "Review {{diffs}}"},
 				},
 			},
 		},
@@ -594,7 +1078,7 @@ func TestDispatchSubtasks_WithFakeLLM(t *testing.T) {
 
 func TestDispatchSubtasks_TokenThresholdSkipIsNotReusableCheckpoint(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 	repoDir := t.TempDir()
 	sess := session.New(repoDir, "feature", "fake", session.SessionOptions{
 		ReviewMode: session.ReviewModeRange,
@@ -616,7 +1100,7 @@ func TestDispatchSubtasks_TokenThresholdSkipIsNotReusableCheckpoint(t *testing.T
 			MaxToolRequestTimes: 5,
 			MainTask: template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: strings.Repeat("context ", 200) + "{{diff}}"},
+					{Role: "user", Content: strings.Repeat("context ", 200) + "{{diffs}}"},
 				},
 			},
 		},
@@ -662,7 +1146,7 @@ func TestDispatchSubtasks_TokenThresholdSkipIsNotReusableCheckpoint(t *testing.T
 
 func TestDispatchSubtasks_MainTaskWithoutTaskDoneIsNotReusableCheckpoint(t *testing.T) {
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	setTestHome(t, tmpHome)
 	repoDir := t.TempDir()
 	sess := session.New(repoDir, "feature", "fake", session.SessionOptions{
 		ReviewMode: session.ReviewModeRange,
@@ -686,7 +1170,7 @@ func TestDispatchSubtasks_MainTaskWithoutTaskDoneIsNotReusableCheckpoint(t *test
 			MaxTokens:           100000,
 			MaxToolRequestTimes: 1,
 			MainTask: template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "Review {{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "Review {{diffs}}"}},
 			},
 		},
 	})
@@ -701,9 +1185,22 @@ func TestDispatchSubtasks_MainTaskWithoutTaskDoneIsNotReusableCheckpoint(t *test
 	if client.calls != 1 {
 		t.Fatalf("LLM calls = %d, want 1", client.calls)
 	}
-	warnings := a.Warnings()
-	if len(warnings) != 1 || warnings[0].Type != "subtask_error" || warnings[0].File != diff.NewPath {
-		t.Fatalf("warnings = %+v, want one subtask_error for %s", warnings, diff.NewPath)
+	// The runner also records the spent round budget, with its incomplete
+	// verdict; the subtask_error is the failure diagnostic this test is about.
+	var limitWarnings, subtaskErrors []AgentWarning
+	for _, w := range a.Warnings() {
+		switch w.Type {
+		case reviewtask.WarningReviewLimitReached:
+			limitWarnings = append(limitWarnings, w)
+		case "subtask_error":
+			subtaskErrors = append(subtaskErrors, w)
+		}
+	}
+	if len(limitWarnings) != 1 || !strings.Contains(limitWarnings[0].Message, "did not complete the task") {
+		t.Fatalf("limit warnings = %+v, want one incomplete verdict", limitWarnings)
+	}
+	if len(subtaskErrors) != 1 || subtaskErrors[0].File != diff.NewPath {
+		t.Fatalf("subtask errors = %+v, want one for %s", subtaskErrors, diff.NewPath)
 	}
 	sess.Finalize()
 
@@ -741,6 +1238,7 @@ func TestDispatchSubtasks_IncompleteMainTaskMarksPartialFailure(t *testing.T) {
 		},
 	}}
 	a := New(Args{
+		MainToolDefs:   []llm.ToolDef{{Type: "function", Function: llm.FunctionDef{Name: "task_done"}}},
 		From:           "main",
 		To:             "feature",
 		LLMClient:      client,
@@ -750,7 +1248,7 @@ func TestDispatchSubtasks_IncompleteMainTaskMarksPartialFailure(t *testing.T) {
 			MaxTokens:           100000,
 			MaxToolRequestTimes: 1,
 			MainTask: template.LlmConversation{
-				Messages: []template.ChatMessage{{Role: "user", Content: "Review {{diff}}"}},
+				Messages: []template.ChatMessage{{Role: "user", Content: "Review {{diffs}}"}},
 			},
 		},
 	})
@@ -764,9 +1262,14 @@ func TestDispatchSubtasks_IncompleteMainTaskMarksPartialFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("one completed file should keep the review partial, got %v", err)
 	}
-	warnings := a.Warnings()
-	if len(warnings) != 1 || warnings[0].Type != "subtask_error" || warnings[0].File != "incomplete.go" {
-		t.Fatalf("warnings = %+v, want one subtask_error for incomplete.go", warnings)
+	var subtaskErrors []AgentWarning
+	for _, w := range a.Warnings() {
+		if w.Type == "subtask_error" {
+			subtaskErrors = append(subtaskErrors, w)
+		}
+	}
+	if len(subtaskErrors) != 1 || subtaskErrors[0].File != "incomplete.go" {
+		t.Fatalf("subtask errors = %+v, want one for incomplete.go", subtaskErrors)
 	}
 }
 
@@ -780,7 +1283,7 @@ func TestDispatchSubtasks_AllDeleted(t *testing.T) {
 			MaxToolRequestTimes: 5,
 			MainTask: template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: "Review {{diff}}"},
+					{Role: "user", Content: "Review {{diffs}}"},
 				},
 			},
 		},
@@ -809,14 +1312,15 @@ func TestAgent_TokenAccumulation(t *testing.T) {
 	}}
 
 	a := New(Args{
-		LLMClient: client,
-		Model:     "fake",
+		MainToolDefs: []llm.ToolDef{{Type: "function", Function: llm.FunctionDef{Name: "task_done"}}},
+		LLMClient:    client,
+		Model:        "fake",
 		Template: template.Template{
 			MaxTokens:           100000,
 			MaxToolRequestTimes: 10,
 			MainTask: template.LlmConversation{
 				Messages: []template.ChatMessage{
-					{Role: "user", Content: "Review {{diff}}"},
+					{Role: "user", Content: "Review {{diffs}}"},
 				},
 			},
 		},

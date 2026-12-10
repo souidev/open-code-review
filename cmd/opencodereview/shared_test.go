@@ -1,13 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package main
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/alibaba/open-code-review/internal/config/rules"
+	"github.com/alibaba/open-code-review/internal/stdout"
 )
+
+func TestResolveMaxTokensPrecedence(t *testing.T) {
+	tests := []struct {
+		name        string
+		cfg         *Config
+		cliOverride int
+		template    int
+		want        int
+		wantErr     bool
+	}{
+		{name: "template default", template: 58888, want: 58888},
+		{name: "zero config is unset", cfg: &Config{}, template: 58888, want: 58888},
+		{name: "saved config", cfg: &Config{MaxTokens: 128000}, template: 58888, want: 128000},
+		{name: "cli overrides config", cfg: &Config{MaxTokens: 128000}, cliOverride: 200000, template: 58888, want: 200000},
+		{name: "negative config", cfg: &Config{MaxTokens: -1}, template: 58888, wantErr: true},
+		{name: "negative cli", cliOverride: -1, template: 58888, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveMaxTokens(tt.template, tt.cfg, tt.cliOverride)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("resolveMaxTokens() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("resolveMaxTokens() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestApplyCLIExcludes_Empty(t *testing.T) {
 	cc := &commonContext{FileFilter: &rules.FileFilter{Exclude: []string{"a"}}}
@@ -36,31 +73,61 @@ func TestApplyCLIExcludes_NilFileFilter(t *testing.T) {
 	}
 }
 
-func TestNewQuietHandle_NoOp(t *testing.T) {
-	h := newQuietHandle("text", "developer")
-	if h.fn != nil {
-		t.Error("expected no-op handle for text/developer")
+// TestNewQuietHandle_Routing pins where [ocr] progress lines go for each
+// (format, audience) pair. The machine-readable + human rows are the fix for
+// #928: those runs used to discard progress entirely, leaving the user staring
+// at a silent terminal until the document appeared.
+func TestNewQuietHandle_Routing(t *testing.T) {
+	tests := []struct {
+		name       string
+		format     string
+		audience   string
+		wantWriter io.Writer
+	}{
+		{name: "text human keeps stdout", format: "text", audience: "human", wantWriter: os.Stdout},
+		{name: "json human streams to stderr", format: "json", audience: "human", wantWriter: os.Stderr},
+		{name: "sarif human streams to stderr", format: "sarif", audience: "human", wantWriter: os.Stderr},
+		{name: "text agent discards", format: "text", audience: "agent", wantWriter: io.Discard},
+		{name: "json agent discards", format: "json", audience: "agent", wantWriter: io.Discard},
+		{name: "sarif agent discards", format: "sarif", audience: "agent", wantWriter: io.Discard},
 	}
-	h.Restore()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := stdout.Writer()
+			h := newQuietHandle(tt.format, tt.audience)
+			if got := stdout.Writer(); got != tt.wantWriter {
+				t.Errorf("progress writer = %#v, want %#v", got, tt.wantWriter)
+			}
+			h.Restore()
+			if got := stdout.Writer(); got != before {
+				t.Errorf("Restore left writer as %#v, want %#v", got, before)
+			}
+		})
+	}
 }
 
-func TestNewQuietHandle_JSON(t *testing.T) {
-	h := newQuietHandle("json", "developer")
-	if h.fn == nil {
-		t.Error("expected fn to be set for json format")
-	}
-	h.Restore()
-	if h.fn != nil {
-		t.Error("expected fn to be nil after Restore")
-	}
-}
+// TestNewQuietHandle_JSONHumanKeepsStdoutForDocument guards the invariant the
+// stderr redirect relies on: progress written through stdout.Writer() must not
+// reach os.Stdout, so the JSON document stays the only thing on stdout and
+// remains parseable.
+func TestNewQuietHandle_JSONHumanKeepsStdoutForDocument(t *testing.T) {
+	var out string
+	// captureStderr must wrap the handle creation: newQuietHandle captures the
+	// current value of os.Stderr, so the pipe has to be installed first.
+	progress := captureStderr(t, func() {
+		out = captureStdout(t, func() {
+			h := newQuietHandle("json", "human")
+			defer h.Restore()
+			fmt.Fprintln(stdout.Writer(), "[ocr] reviewing foo.go")
+		})
+	})
 
-func TestNewQuietHandle_Agent(t *testing.T) {
-	h := newQuietHandle("text", "agent")
-	if h.fn == nil {
-		t.Error("expected fn to be set for agent audience")
+	if out != "" {
+		t.Errorf("stdout must stay clean for the document, got %q", out)
 	}
-	h.Restore()
+	if !strings.Contains(progress, "[ocr] reviewing foo.go") {
+		t.Errorf("progress must reach stderr, got %q", progress)
+	}
 }
 
 func TestQuietHandle_NilReceiver(t *testing.T) {
@@ -69,7 +136,7 @@ func TestQuietHandle_NilReceiver(t *testing.T) {
 }
 
 func TestQuietHandle_IdempotentRestore(t *testing.T) {
-	h := newQuietHandle("json", "developer")
+	h := newQuietHandle("json", "human")
 	h.Restore()
 	h.Restore()
 	if h.fn != nil {
@@ -199,6 +266,41 @@ func TestResolveWorkingDir_BareRepoFailsLoudly(t *testing.T) {
 	_, _, err := resolveWorkingDir(bare, true)
 	if err == nil {
 		t.Fatal("expected error for a bare repo (no work tree), got nil")
+	}
+}
+
+func TestResolveWorkingDir_GitProbeFailure(t *testing.T) {
+	repo := initTestGitRepo(t)
+	sub := filepath.Join(repo, "subproject1", "src")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	if isGit, err := probeGitDir(sub); err == nil && isGit {
+		t.Skip("installed git does not honor GIT_TEST_ASSUME_DIFFERENT_OWNER")
+	}
+
+	gotScan, isGit, err := resolveWorkingDir(sub, false)
+	if err != nil {
+		t.Fatalf("scan path must tolerate an unusable git: %v", err)
+	}
+	if isGit {
+		t.Error("probe refusal must degrade to non-git mode, not isGit=true")
+	}
+	if gotScan == "" {
+		t.Error("scan path must still resolve a directory")
+	}
+
+	_, _, err = resolveWorkingDir(sub, true)
+	if err == nil {
+		t.Fatal("review path must fail when git cannot read the repository")
+	}
+	if !strings.Contains(err.Error(), "cannot determine") {
+		t.Errorf("review path error should name the probe failure, got: %v", err)
 	}
 }
 

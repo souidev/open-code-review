@@ -1,10 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
 package main
 
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -102,10 +107,16 @@ func applyManualConfig(configPath string, cfg *Config, result providerTUIResult)
 	if result.model == "" {
 		return fmt.Errorf("model is required for manual configuration")
 	}
+	// The other writer of llm.url (ocr config set) validates the same way, so
+	// the two cannot disagree about what a valid value is.
+	baseURL := strings.TrimSpace(result.url)
+	if err := validateBaseURL(baseURL); err != nil {
+		return fmt.Errorf("invalid URL for manual configuration: %w", err)
+	}
 
 	cfg.Provider = ""
 	cfg.Model = ""
-	cfg.Llm.URL = result.url
+	cfg.Llm.URL = baseURL
 	cfg.Llm.Model = result.model
 	cfg.Llm.AuthToken = result.apiKey
 	authHeader, err := llm.NormalizeAuthHeader(result.authHeader)
@@ -140,7 +151,7 @@ func applyManualConfig(configPath string, cfg *Config, result providerTUIResult)
 	fmt.Printf("Model: %s\n", result.model)
 
 	fmt.Println("\nTesting connection...")
-	if err := runLLMTest(); err != nil {
+	if err := runLLMTestPath(configPath); err != nil {
 		fmt.Fprintf(os.Stderr, "Connection test failed: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Configuration has been saved. Fix the issue and run 'ocr llm test' to re-verify.")
 		return nil
@@ -152,6 +163,9 @@ func applyManualConfig(configPath string, cfg *Config, result providerTUIResult)
 func applyCustomProviderConfig(configPath string, cfg *Config, result providerTUIResult) error {
 	if result.provider == "" {
 		return fmt.Errorf("provider name is required")
+	}
+	if err := validateProviderName(result.provider); err != nil {
+		return err
 	}
 	model := result.resolvedModel()
 	if model == "" {
@@ -214,7 +228,7 @@ func applyCustomProviderConfig(configPath string, cfg *Config, result providerTU
 	fmt.Printf("Model: %s\n", model)
 
 	fmt.Println("\nTesting connection...")
-	if err := runLLMTest(); err != nil {
+	if err := runLLMTestPath(configPath); err != nil {
 		fmt.Fprintf(os.Stderr, "Connection test failed: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Provider configuration has been saved. Fix the issue and run 'ocr llm test' to re-verify.")
 		return nil
@@ -222,6 +236,44 @@ func applyCustomProviderConfig(configPath string, cfg *Config, result providerTU
 
 	fmt.Println("\nTip: run 'ocr config model' to switch model later.")
 	return nil
+}
+
+// checkAPIKeyRequirement decides whether a provider selection may be saved with
+// no api_key. It mirrors the resolver's precedence (static api_key ->
+// api_key_cmd -> env var), so an already-configured command satisfies the
+// requirement and picking a model for such a provider does not fail and abandon
+// the save. apiKeyCmd is trimmed because the resolver treats a whitespace-only
+// command as unset, so without this a command of "   " would satisfy the check
+// here and then fail resolution with "no api_key or api_key_cmd configured".
+//
+// Ambient-auth and external-auth providers have no credential to save here:
+// their credentials come from the environment chain or a dedicated token store
+// rather than the config file.
+func checkAPIKeyRequirement(providerName, apiKey, apiKeyCmd string, preset llm.Provider, isPreset bool, entry ProviderEntry) error {
+	if apiKey != "" || strings.TrimSpace(apiKeyCmd) != "" {
+		return nil
+	}
+	switch {
+	case isPreset && providerUsesExternalCredentials(preset, entry):
+		return nil
+	case isPreset && preset.EnvVar != "":
+		if os.Getenv(preset.EnvVar) == "" {
+			return fmt.Errorf("API key is required for provider %s (configure it, set providers.%s.api_key_cmd, or set $%s)", providerName, providerName, preset.EnvVar)
+		}
+		return nil
+	default:
+		return fmt.Errorf("API key is required for provider %s (configure it or set providers.%s.api_key_cmd)", providerName, providerName)
+	}
+}
+
+func providerUsesExternalCredentials(preset llm.Provider, entry ProviderEntry) bool {
+	if preset.ExternalAuth {
+		return true
+	}
+	if entry.Protocol != "" {
+		return llm.NormalizeProtocol(entry.Protocol) == llm.ProtocolAnthropicBedrock
+	}
+	return preset.AmbientAuth || llm.NormalizeProtocol(preset.Protocol) == llm.ProtocolAnthropicBedrock
 }
 
 func applyOfficialProviderConfig(configPath string, cfg *Config, result providerTUIResult) error {
@@ -235,14 +287,8 @@ func applyOfficialProviderConfig(configPath string, cfg *Config, result provider
 
 	preset, isPreset := llm.LookupProvider(result.provider)
 
-	if result.apiKey == "" {
-		if isPreset && preset.EnvVar != "" {
-			if os.Getenv(preset.EnvVar) == "" {
-				return fmt.Errorf("API key is required for provider %s (configure it or set $%s)", result.provider, preset.EnvVar)
-			}
-		} else {
-			return fmt.Errorf("API key is required for provider %s", result.provider)
-		}
+	if err := checkAPIKeyRequirement(result.provider, result.apiKey, cfg.Providers[result.provider].APIKeyCmd, preset, isPreset, cfg.Providers[result.provider]); err != nil {
+		return err
 	}
 
 	if cfg.Providers == nil {
@@ -257,7 +303,8 @@ func applyOfficialProviderConfig(configPath string, cfg *Config, result provider
 	if result.apiKey != "" {
 		entry.APIKey = result.apiKey
 	} else {
-		// Confirmed empty key: clear saved api_key so resolver falls back to $ENV_VAR.
+		// Confirmed empty key: clear saved api_key so the resolver falls back to
+		// api_key_cmd (when set) or $ENV_VAR.
 		entry.APIKey = ""
 	}
 	cfg.Providers[result.provider] = entry
@@ -276,7 +323,7 @@ func applyOfficialProviderConfig(configPath string, cfg *Config, result provider
 	fmt.Printf("Model: %s\n", model)
 
 	fmt.Println("\nTesting connection...")
-	if err := runLLMTest(); err != nil {
+	if err := runLLMTestPath(configPath); err != nil {
 		fmt.Fprintf(os.Stderr, "Connection test failed: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Provider configuration has been saved. Fix the issue and run 'ocr llm test' to re-verify.")
 		return nil
@@ -311,6 +358,12 @@ func runConfigModel() error {
 		if entry, ok := cfg.Providers[cfg.Provider]; ok {
 			currentModel = activeModelForProvider(cfg, cfg.Provider, entry)
 			provider.Models = mergeModelLists(provider.Models, entry.Models)
+			// Surface the effective Base URL: a configured override takes
+			// precedence over the preset default so users can confirm their
+			// gateway is in use from the model picker.
+			if entry.URL != "" {
+				provider.BaseURL = entry.URL
+			}
 		}
 	} else {
 		isCustom = true
@@ -391,11 +444,14 @@ func saveConfig(path string, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
+	// WriteFile applies 0o600 only when creating the file; existing files keep
+	// their prior permissions. Tighten an existing config before writing any
+	// credential material; a missing file will be created as 0600 below.
+	if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("chmod config: %w", err)
+	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("write config: %w", err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("chmod config: %w", err)
 	}
 	return nil
 }
@@ -408,4 +464,21 @@ func maskKey(key string) string {
 		return "***"
 	}
 	return key[:4] + "***" + key[len(key)-4:]
+}
+
+// validateBaseURL checks that a provider Base URL has an http or https scheme
+// and a non-empty host, giving the user immediate feedback rather than
+// a runtime failure when the LLM client tries to use it.
+func validateBaseURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid Base URL %q: %w", raw, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("Base URL must use http or https scheme, got %q", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return fmt.Errorf("Base URL %q must include a host", raw)
+	}
+	return nil
 }

@@ -14,8 +14,9 @@ the data is enough to answer "what did the agent spend time on?",
 Telemetry is **off by default**. Once enabled, OCR exports:
 
 - **Spans** — three pipeline-level spans (`review.run`, `diff.parse`,
-  `subtask.execute.<file>`) plus one short-lived `event.*` span per
-  decision-point event.
+  `subtask.execute.group.<group-key>`), LLM request spans (`llm.request`),
+  tool execution spans (`tool.execute.<tool-name>`), and short-lived
+  `event.*` spans at decision points.
 - **Metrics** — aggregated counts and histograms for review duration,
   files reviewed, comments generated, LLM requests / tokens / latency,
   and tool calls / latency.
@@ -61,9 +62,8 @@ The result in `~/.opencodereview/config.json`:
 ```bash
 export OCR_ENABLE_TELEMETRY=1
 export OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4317   # implies exporter=otlp
-export OTEL_EXPORTER_OTLP_PROTOCOL=grpc             # default. NOTE: only grpc is currently
-                                                    # implemented; http/protobuf and http/json
-                                                    # are accepted but not yet wired up.
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc             # default; http/protobuf and http/json
+                                                    # are also supported
 export OTEL_SERVICE_NAME=open-code-review-prod      # optional; default: open-code-review
 export OCR_CONTENT_LOGGING=0                        # reserved / currently a no-op (see Content logging)
 ```
@@ -71,29 +71,70 @@ export OCR_CONTENT_LOGGING=0                        # reserved / currently a no-
 Setting `OTEL_EXPORTER_OTLP_ENDPOINT` also forces `exporter=otlp` —
 useful for one-off `OTEL_EXPORTER_OTLP_ENDPOINT=… ocr review` runs.
 
+### Endpoint format
+
+The endpoint may be a bare `host:port` or carry a scheme. With a scheme, the
+scheme decides the transport security: `http://` is plaintext, `https://` uses
+TLS. A bare `host:port` uses TLS.
+
+Note that the default port differs by protocol — `4317` for gRPC, `4318` for
+HTTP:
+
+```bash
+# gRPC (default)
+export OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4317
+
+# HTTP
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+
+For the HTTP protocols the endpoint is a **base URL**, and the per-signal path
+is appended to it — so `http://localhost:4318` sends traces to
+`http://localhost:4318/v1/traces`. A base path is preserved, which is what
+backends served under a prefix require:
+
+```bash
+# traces go to http://collector:3000/api/public/otel/v1/traces
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:3000/api/public/otel
+```
+
+gRPC has no URL path, so this applies to the HTTP protocols only.
+
 ## What gets exported
 
 ### Spans
 
-The full span tree for a review:
+An example span tree for a review:
 
 ```
 review.run
 ├── diff.parse
 ├── event.review.started                   (decision-point event)
-├── subtask.execute.<file1>
-│   ├── event.plan.skipped                 (when changes are below threshold)
+├── event.grouping.skipped                 (when the change set is below the grouping thresholds)
+├── subtask.execute.group.<group-key1>
+│   ├── event.plan.skipped                 (when changes are below both thresholds)
 │   ├── event.plan.failed                  (when plan phase errored)
 │   ├── event.token.threshold.exceeded     (when prompt > 80% of max_tokens)
+│   ├── main.loop                          (one span per review round)
+│   │   ├── llm.request
+│   │   └── tool.execute.<tool-name>
 │   └── event.subtask.error                (when the subtask errored)
-├── subtask.execute.<file2>
+├── subtask.execute.group.<group-key2>
 └── …
 ```
 
-LLM round trips and tool executions are **not** emitted as separate
-spans — they show up only in metrics (see below). Decision-point events
-fire as short-lived `event.<name>` spans attached to the current
-context.
+One `subtask.execute.group.*` span is emitted per reviewed **group**, not
+per file — files are bundled semantically before review. The group key is
+the group's file paths, sorted and comma-joined (a single path when the
+group holds one file).
+
+The main review loop records LLM requests and tool executions as
+`llm.request` and `tool.execute.<tool-name>` spans, respectively. Their
+aggregate counts and latency are also recorded as metrics (see below).
+Decision-point events fire as short-lived `event.<name>` spans attached
+to the current context.
 
 Each span carries useful attributes:
 
@@ -101,12 +142,17 @@ Each span carries useful attributes:
 |---|---|
 | `review.run` | `error` (set when the run failed) |
 | `diff.parse` | `files.changed`, `lines.inserted`, `lines.deleted` |
-| `subtask.execute.<file>` | `file.path`, `lines.changed`, `lines.inserted`, `lines.deleted` |
+| `subtask.execute.group.<group-key>` | `group.label`, `group.file_count`, `lines.changed`, `lines.changed.max_file` |
+| `main.loop` | `group.label`, `round` |
+| `llm.request` | `llm.model`, `llm.duration_ms`, `llm.total_tokens`, `llm.status` |
+| `tool.execute.<tool-name>` | `tool.name`, `tool.duration_ms`, `tool.status` |
 | `event.review.started` | `file.count`, `review.count`, `repo.dir` |
-| `event.plan.skipped` | `file.path`, `lines.changed`, `threshold` |
-| `event.plan.failed` | `file.path`, `message` |
-| `event.token.threshold.exceeded` | `file.path`, `tokens`, `max_tokens` |
-| `event.subtask.error` | `file.path`, `error` |
+| `event.review.skipped` | `reason` (`too_large` / `deleted` / `no_supported_files`), `file.count`, `too_large.count` |
+| `event.grouping.skipped` | `strategy`, `file.count`, `lines.changed`, `threshold.files`, `threshold.lines` |
+| `event.plan.skipped` | `group.label`, `group.file_count`, `lines.changed`, `lines.changed.max_file`, `threshold`, `threshold.group` |
+| `event.plan.failed` | `group.label`, `message` |
+| `event.token.threshold.exceeded` | `group.label`, `tokens`, `max_tokens`, `round` |
+| `event.subtask.error` | `group.label`, `error` |
 
 ### Metrics
 
@@ -133,10 +179,12 @@ The full list:
 |---|---|
 | `review.started` | Diffs loaded; we know how many files we'll review. |
 | `no.files.changed` | The diff resolved to zero files. |
-| `plan.skipped` | A file was below `PLAN_MODE_LINE_THRESHOLD`. |
+| `review.skipped` | Selection left nothing to review; `reason` is `too_large`, `deleted`, or `no_supported_files`. |
+| `grouping.skipped` | The change set held fewer than `GROUPING_MIN_FILES` files, so the grouping call was skipped. `strategy` is `bundle_all` (churn below `GROUPING_BUNDLE_LINE_THRESHOLD`, every file in one group) or `per_file` (at or above it, one group per file). A single-file change set is always `per_file` — there is nothing to partition, whatever the thresholds say — and reports only here, with no terminal line. |
+| `plan.skipped` | A group was below both plan thresholds: its largest file changed fewer than `PLAN_MODE_LINE_THRESHOLD` lines, and (for 2+ file groups) the total was below `PLAN_MODE_GROUP_LINE_THRESHOLD`. |
 | `plan.failed` | The plan phase errored; main loop ran without a plan. |
-| `token.threshold.exceeded` | Initial prompt tokens > 80 % of `MAX_TOKENS`; file skipped. |
-| `subtask.error` | A per-file subtask errored — emitted with `Error` span status. |
+| `token.threshold.exceeded` | Prompt tokens > 80 % of `MAX_TOKENS` (the input ceiling); group skipped. |
+| `subtask.error` | A per-group subtask errored — emitted with `Error` span status. |
 
 Use these to alert on degraded review quality long before a user
 notices.
@@ -158,6 +206,18 @@ If you need to inspect what was sent to or returned from the LLM, use
 the local JSONL transcripts that the [Session Viewer](../viewer/)
 reads. Those live entirely on disk under `~/.opencodereview/` and are
 never shipped to the collector.
+
+For deeper debugging, set `OCR_RAW_LOGGING=1` to capture one JSONL record per
+LLM HTTP attempt, including SDK retries, in `raw/<encoded-repo>/<session-id>.jsonl`
+under the OCR storage directory (default `~/.opencodereview`). A collector watching
+`raw/*/*.jsonl` also receives Analysis attempts from `ocr review --analysis`.
+Filter `task_type` by `analysis_task` or `main_task` for Analysis or Review main
+requests respectively. Both use `memory_compression_task` for context compression.
+
+Raw capture is off by default. With streaming enabled, the
+capture reads the entire response body before handing it on to the
+rest of the processing. Capture redacts headers but records
+request and response bodies as-is.
 
 ## Recipes
 
@@ -252,11 +312,13 @@ OCR exports **everything**. There is no sampling configuration; OTel's
 sampling is the responsibility of your collector. For a typical review
 run that's:
 
-- 1 `review.run` span + 1 `diff.parse` span + 1 `subtask.execute.<file>`
-  span per reviewed file + 1 short-lived `event.*` span per
-  decision-point event.
-- A 10-file PR produces ~15–25 spans total. LLM round trips and tool
-  calls add to the metric counters but do not create extra spans.
+- 1 `review.run` span + 1 `diff.parse` span + 1
+  `subtask.execute.group.<group-key>` span per reviewed group (plus its
+  `plan.execute` / `main.loop` / `review_filter.execute` children) + 1
+  short-lived `event.*` span per decision-point event, plus
+  `llm.request` and `tool.execute.<tool-name>` spans.
+- The total span count depends on the reviewed groups, review rounds,
+  LLM requests, and tool executions, rather than file count alone.
 
 The export is **batched and asynchronous** — telemetry doesn't block
 the review loop. If the collector is unreachable, OCR logs a warning
@@ -267,7 +329,8 @@ and continues; the review still produces its normal output.
 | Symptom | Likely cause |
 |---|---|
 | Nothing exported | `OCR_ENABLE_TELEMETRY` / `telemetry.enabled` is unset. The default is **off**. |
-| OTLP works locally, fails in prod | OCR currently only implements OTLP/gRPC — `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` (or `http/json`) is accepted but not yet wired up, so switching it won't help. Verify the endpoint and that the collector is listening for gRPC. |
+| OTLP works locally, fails in prod | Check that the protocol matches the collector. The default is gRPC, and many managed backends accept OTLP over HTTP only — set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and use the HTTP port (`4318`, not `4317`). |
+| Nothing arrives, no error | The exporter is created lazily, so a wrong endpoint fails silently at export time rather than at startup. Check the collector's access log for the path being requested: for the HTTP protocols the endpoint is a base URL and the signal path is appended, so `http://host:4318` posts to `http://host:4318/v1/traces`. |
 | Spans show but no metrics | Some collectors only enable the traces pipeline by default; add a `metrics` pipeline in the config. |
 | Prompts missing from spans | OCR never attaches prompt content to telemetry — see [Content logging](#content-logging). Inspect transcripts via [Session Viewer](../viewer/) instead. |
 
